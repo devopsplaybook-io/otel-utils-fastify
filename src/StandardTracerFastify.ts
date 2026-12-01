@@ -132,6 +132,12 @@ export interface StandardTracerFastifyRegisterHooksOptions {
    * leading `"/"` is prepended and trailing slashes are removed, with a
    * warning. `""` (or a whitespace-only value) means `"/"`, which traces every
    * path.
+   *
+   * The boundary is compared against the raw path first and, when that does
+   * not match, against its percent-decoded form (the router matches encoded
+   * targets by their decoded path). Malformed percent-encoding falls back to
+   * the raw path (fail-open). The `url.path` attribute keeps the raw request
+   * path.
    */
   rootApiPath?: string;
   /**
@@ -281,6 +287,9 @@ export interface StandardTracerFastifyRegisterHooksOptions {
  *   level and the request continues untraced. A span created before an
  *   `onRequest` setup failure is ended (best effort) so it is not leaked.
  * - Skips OPTIONS requests and requests outside the configured `rootApiPath`.
+ *   The `rootApiPath` boundary is matched against the raw path and, when that
+ *   does not match, against its percent-decoded form; malformed encoding falls
+ *   back to the raw path (fail-open).
  * - Additional filtering via `ignoreList` (exact), `ignoreListPrefix`, `ignoreListSuffix`
  *   — checked in that order with short-circuit evaluation.
  *
@@ -419,10 +428,20 @@ export function StandardTracerFastifyRegisterHooks(
     method: string;
   }
 
-  const isPathTraced = (path: string): boolean =>
-    rootApiPath === "/" ||
-    path === rootApiPath ||
-    path.startsWith(`${rootApiPath}/`);
+  // The raw path is checked first so the common case never decodes. Only when
+  // it does not match is the percent-decoded form compared, because the router
+  // matches encoded targets by their decoded path (`/%61pi/x` routes like
+  // `/api/x`). This can only add traces, never drop a raw match.
+  const isPathTraced = (path: string): boolean => {
+    if (rootApiPath === "/") {
+      return true;
+    }
+    if (path === rootApiPath || path.startsWith(`${rootApiPath}/`)) {
+      return true;
+    }
+    const decoded = decodePathForBoundary(path);
+    return decoded === rootApiPath || decoded.startsWith(`${rootApiPath}/`);
+  };
 
   const isSpanNameIgnored = (spanName: string): boolean =>
     ignoreListSet.has(spanName) ||
@@ -872,6 +891,24 @@ function getRequestPath(url: string): string {
     return url.split("?")[0];
   }
   return new URL(url, INTERNAL_URL_BASE).pathname;
+}
+
+/**
+ * Decodes a request path for the `rootApiPath` boundary comparison only. The
+ * router matches percent-encoded targets by their decoded form, so an encoded
+ * prefix segment (e.g. `/%61pi/x`) must be classified like its decoded path.
+ * Returns the raw path unchanged when it has no escapes or the encoding is
+ * malformed (fail-open); the recorded `url.path` keeps the raw request path.
+ */
+function decodePathForBoundary(path: string): string {
+  if (!path.includes("%")) {
+    return path;
+  }
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
 }
 
 function isClientError(error: Error): boolean {
