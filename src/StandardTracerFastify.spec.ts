@@ -86,6 +86,12 @@ function buildApp(
       statusCode: 400,
     });
   });
+  app.get("/api/redirect-error", async () => {
+    throw Object.assign(new Error("redirect failure"), { statusCode: 302 });
+  });
+  app.get("/api/created-error", async () => {
+    throw Object.assign(new Error("created failure"), { statusCode: 201 });
+  });
   app.get("/api/custom-name-error", async () => {
     throw Object.assign(new Error("custom failure"), { name: "CustomError" });
   });
@@ -574,6 +580,24 @@ describe("span lifecycle", () => {
     );
     expect(moduleLogger.warn).not.toHaveBeenCalled();
   });
+
+  test.each([
+    ["/api/created-error", "created failure"],
+    ["/api/redirect-error", "redirect failure"],
+  ])(
+    "logs a thrown 2xx/3xx statusCode error at error level with the stack (%s)",
+    async (url, message) => {
+      const { app, mockLogger, mockSpan } = buildApp();
+      await app.inject({ method: "GET", url });
+      const moduleLogger = mockLogger.createModuleLogger.mock.results[0].value;
+      expect(moduleLogger.error).toHaveBeenCalledWith(
+        message,
+        expect.any(Error),
+        mockSpan,
+      );
+      expect(moduleLogger.warn).not.toHaveBeenCalled();
+    },
+  );
 
   test("uses error.code as error.type for Fastify-generated errors", async () => {
     const { app, mockSpan } = buildApp();
@@ -1738,6 +1762,66 @@ describe("standardMeter option", () => {
       "network.protocol.version": "1.1",
       "http.route": "/api/error-test",
       "http.response.status_code": 500,
+      "error.type": "Error",
+    });
+  });
+
+  test("records the metric error.type for a thrown 403", async () => {
+    const meter = createMockMeter();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { app } = buildApp({ standardMeter: meter as any });
+
+    await app.inject({ method: "GET", url: "/api/forbidden" });
+
+    expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+    const [, attributes] = meter.histogram.record.mock.calls[0];
+    expect(attributes).toEqual({
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "network.protocol.version": "1.1",
+      "http.route": "/api/forbidden",
+      "http.response.status_code": 403,
+      "error.type": "Error",
+    });
+  });
+
+  test("records the metric error.type for a thrown FST_ERR_VALIDATION 400", async () => {
+    const meter = createMockMeter();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { app } = buildApp({ standardMeter: meter as any });
+
+    await app.inject({ method: "GET", url: "/api/validation-error" });
+
+    expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+    const [, attributes] = meter.histogram.record.mock.calls[0];
+    expect(attributes).toEqual({
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "network.protocol.version": "1.1",
+      "http.route": "/api/validation-error",
+      "http.response.status_code": 400,
+      "error.type": "FST_ERR_VALIDATION",
+    });
+  });
+
+  test("records the metric error.type when a custom error handler answers 2xx", async () => {
+    const meter = createMockMeter();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { app } = buildApp({ standardMeter: meter as any });
+    app.setErrorHandler((_error, _req, reply) => {
+      reply.status(200).send({ swallowed: true });
+    });
+
+    await app.inject({ method: "GET", url: "/api/error-test" });
+
+    expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+    const [, attributes] = meter.histogram.record.mock.calls[0];
+    expect(attributes).toEqual({
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "network.protocol.version": "1.1",
+      "http.route": "/api/error-test",
+      "http.response.status_code": 200,
       "error.type": "Error",
     });
   });
