@@ -381,6 +381,56 @@ describe("error handling", () => {
     expect(observations).toHaveLength(1);
     expect(observations[0].attributes["error.type"]).toBe("Error");
   });
+
+  test("records the metric error.type for a thrown 403", async () => {
+    const { meter, observations } = createRecordingMeter();
+    const app = Fastify();
+    registerHooks(app, { standardMeter: meter });
+    app.get("/api/forbidden", async () => {
+      throw Object.assign(new Error("forbidden"), { statusCode: 403 });
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/forbidden" });
+    expect(res.statusCode).toBe(403);
+
+    const span = exporter
+      .getFinishedSpans()
+      .find((s) => s.name === "GET-/api/forbidden");
+    expect(span).toBeDefined();
+    expect(span!.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span!.attributes["error.type"]).toBe("Error");
+    expect(observations).toHaveLength(1);
+    expect(observations[0].attributes["error.type"]).toBe("Error");
+    expect(observations[0].attributes["http.response.status_code"]).toBe(403);
+  });
+
+  test("records the metric error.type for a thrown FST_ERR_VALIDATION 400", async () => {
+    const { meter, observations } = createRecordingMeter();
+    const app = Fastify();
+    registerHooks(app, { standardMeter: meter });
+    app.get("/api/validation-error", async () => {
+      throw Object.assign(new Error("validation failed"), {
+        code: "FST_ERR_VALIDATION",
+        statusCode: 400,
+      });
+    });
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/validation-error",
+    });
+    expect(res.statusCode).toBe(400);
+
+    const span = exporter
+      .getFinishedSpans()
+      .find((s) => s.name === "GET-/api/validation-error");
+    expect(span).toBeDefined();
+    expect(span!.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span!.attributes["error.type"]).toBe("FST_ERR_VALIDATION");
+    expect(observations).toHaveLength(1);
+    expect(observations[0].attributes["error.type"]).toBe("FST_ERR_VALIDATION");
+    expect(observations[0].attributes["http.response.status_code"]).toBe(400);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -673,6 +723,35 @@ describe("cross-registration telemetry ownership", () => {
       "url.scheme": "http",
       "network.protocol.version": "1.1",
       "http.route": "/api/child",
+      "http.response.status_code": 200,
+    });
+    expect(warnings).toEqual([]);
+  });
+
+  test("meter only on the root: one observation reusing the captured route template", async () => {
+    const root = createRecordingMeter();
+    const { logger, warnings } = createRecordingLogger();
+    const app = Fastify();
+    app.register(async (childInstance) => {
+      registerHooks(childInstance, undefined, logger);
+      childInstance.get("/api/files/:id", async () => ({ ok: true }));
+    });
+    app.after(() => {
+      registerHooks(app, { standardMeter: root.meter }, logger);
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/files/42" });
+    expect(res.statusCode).toBe(200);
+
+    const spans = exporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0].name).toBe("GET-/api/files/_id");
+    expect(root.observations).toHaveLength(1);
+    expect(root.observations[0].attributes).toEqual({
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "network.protocol.version": "1.1",
+      "http.route": "/api/files/:id",
       "http.response.status_code": 200,
     });
     expect(warnings).toEqual([]);

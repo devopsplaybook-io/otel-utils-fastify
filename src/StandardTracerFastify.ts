@@ -79,6 +79,12 @@ interface RequestState {
   startTime: bigint;
   errorType?: string;
   histogram?: Histogram;
+  // Captured by the registration that created the span so that endSpan and the
+  // metric-adoption path never re-derive (and can never disagree on) the
+  // normalized method, route template and path.
+  method: string;
+  routeTemplate?: string;
+  path: string;
 }
 
 // One record per traced request. The span (and its context and start time) is
@@ -135,7 +141,8 @@ export interface StandardTracerFastifyRegisterHooksOptions {
    * Entries are trimmed and normalized like the span name of the selected
    * format at registration, so `"GET-/api/files/:id"` matches
    * `/api/files/:id` without manual sanitization; invalid entries are ignored
-   * with a warning. Checked first, with a linear scan over the array entries.
+   * with a warning. Checked first, as an exact match against a `Set` built at
+   * registration.
    */
   ignoreList?: string[];
   /**
@@ -208,10 +215,11 @@ export interface StandardTracerFastifyRegisterHooksOptions {
    * {@link histogramOptions} to change them.
    * Recorded attributes: `http.request.method` (normalized to `_OTHER` for
    * unknown methods), `url.scheme`, `network.protocol.version`, `http.route`
-   * (only when a route matched) and `http.response.status_code` — or
-   * `error.type` instead of a status code for aborted/timed-out requests.
-   * Returned 5xx responses also carry `error.type` (the status code as a
-   * string, or the specific value recorded by `onError`). Note that
+   * (only when a route matched) and `http.response.status_code`. Errors
+   * recorded by `onError` add the same `error.type` as the span regardless of
+   * the status code; aborted/timed-out requests carry `error.type` instead of
+   * a status code. Returned 5xx responses without a recorded error carry the
+   * status code as a string in `error.type`. Note that
    * {@link StandardMeter} prefixes the metric name with the service id by
    * default, so it is exported as `<SERVICE_ID>.http.server.request.duration`;
    * set {@link unprefixedMetricName} to export the exact semconv name.
@@ -267,7 +275,8 @@ export interface StandardTracerFastifyRegisterHooksOptions {
  *   `error.type` set to the status code as a string.
  * - Ends the span on response, handler error, client abort or connection timeout.
  * - Logs errors via the provided {@link StandardLogger} with trace context;
- *   client errors (`statusCode < 500`) are logged at warn level.
+ *   client errors (`400 <= statusCode < 500`) are logged at warn level, every
+ *   other thrown error at error level with its stack.
  * - Tracing is fail-open: a fault in any hook is caught, logged once at warn
  *   level and the request continues untraced. A span created before an
  *   `onRequest` setup failure is ended (best effort) so it is not leaked.
@@ -355,6 +364,7 @@ export function StandardTracerFastifyRegisterHooks(
     spanNameFormat,
     warn,
   );
+  const ignoreListSet = new Set(ignoreList);
   const {
     histogramOptions,
     standardMeter,
@@ -409,6 +419,16 @@ export function StandardTracerFastifyRegisterHooks(
     method: string;
   }
 
+  const isPathTraced = (path: string): boolean =>
+    rootApiPath === "/" ||
+    path === rootApiPath ||
+    path.startsWith(`${rootApiPath}/`);
+
+  const isSpanNameIgnored = (spanName: string): boolean =>
+    ignoreListSet.has(spanName) ||
+    ignoreListPrefix.some((p) => spanName.startsWith(p)) ||
+    ignoreListSuffix.some((s) => spanName.endsWith(s));
+
   // Returns the span identity for a request this registration would trace, or
   // `undefined` when the request is filtered out. Used both by span creation
   // and by metric adoption so that a registration records only for requests it
@@ -418,11 +438,7 @@ export function StandardTracerFastifyRegisterHooks(
       return undefined;
     }
     const path = getRequestPath(req.url);
-    if (
-      rootApiPath !== "/" &&
-      path !== rootApiPath &&
-      !path.startsWith(`${rootApiPath}/`)
-    ) {
+    if (!isPathTraced(path)) {
       return undefined;
     }
     const routeTemplate = req.routeOptions.url;
@@ -434,15 +450,27 @@ export function StandardTracerFastifyRegisterHooks(
       path,
       unmatchedRouteSpanName,
     );
-    if (
-      ignoreList.includes(spanName) ||
-      ignoreListPrefix.some((p) => spanName.startsWith(p)) ||
-      ignoreListSuffix.some((s) => spanName.endsWith(s))
-    ) {
+    if (isSpanNameIgnored(spanName)) {
       return undefined;
     }
     return { spanName, path, routeTemplate, method };
   };
+
+  // Does this registration trace a request already traced by another one?
+  // Derived from the captured state: no second path split or method
+  // normalization. A state only exists for traced requests, so every
+  // registration already skipped OPTIONS for it.
+  const wouldTraceState = (state: RequestState): boolean =>
+    isPathTraced(state.path) &&
+    !isSpanNameIgnored(
+      buildSpanName(
+        spanNameFormat,
+        state.method,
+        state.routeTemplate,
+        state.path,
+        unmatchedRouteSpanName,
+      ),
+    );
 
   const endSpan = (
     req: FastifyRequest,
@@ -452,7 +480,14 @@ export function StandardTracerFastifyRegisterHooks(
     if (!state) {
       return;
     }
-    const { span, startTime, histogram, errorType: recordedErrorType } = state;
+    const {
+      span,
+      startTime,
+      histogram,
+      method,
+      routeTemplate,
+      errorType: recordedErrorType,
+    } = state;
     const errorRecorded = recordedErrorType !== undefined;
     clearRequestState(req);
     try {
@@ -478,14 +513,10 @@ export function StandardTracerFastifyRegisterHooks(
         const durationSeconds =
           Number(process.hrtime.bigint() - startTime) / 1e9;
         const attributes: Record<string, string | number> = {
-          [ATTR_HTTP_REQUEST_METHOD]: normalizeHttpMethod(
-            req.method,
-            knownHttpMethods,
-          ),
+          [ATTR_HTTP_REQUEST_METHOD]: method,
           [ATTR_URL_SCHEME]: req.protocol,
           [ATTR_NETWORK_PROTOCOL_VERSION]: req.raw.httpVersion,
         };
-        const routeTemplate = req.routeOptions.url;
         if (routeTemplate) {
           attributes[ATTR_HTTP_ROUTE] = routeTemplate;
         }
@@ -493,10 +524,14 @@ export function StandardTracerFastifyRegisterHooks(
           attributes[ATTR_ERROR_TYPE] = end.errorType;
         } else if (end.statusCode !== undefined) {
           attributes[ATTR_HTTP_RESPONSE_STATUS_CODE] = end.statusCode;
-          if (end.statusCode >= 500) {
-            // A specific thrown-error value wins over the status-code default.
-            attributes[ATTR_ERROR_TYPE] =
-              recordedErrorType ?? String(end.statusCode);
+          if (recordedErrorType !== undefined) {
+            // onError recorded a thrown error: mirror the span's error.type on
+            // the metric regardless of the status code (4xx from Fastify, or
+            // 2xx/3xx from a custom error handler).
+            attributes[ATTR_ERROR_TYPE] = recordedErrorType;
+          } else if (end.statusCode >= 500) {
+            // Returned 5xx without a recorded exception: status-code default.
+            attributes[ATTR_ERROR_TYPE] = String(end.statusCode);
           }
         }
         histogram.record(durationSeconds, attributes);
@@ -519,7 +554,7 @@ export function StandardTracerFastifyRegisterHooks(
         if (
           !existing.histogram &&
           requestDurationHistogram &&
-          getTracedRequest(req)
+          wouldTraceState(existing)
         ) {
           existing.histogram = requestDurationHistogram;
         }
@@ -565,6 +600,9 @@ export function StandardTracerFastifyRegisterHooks(
         context: trace.setSpan(callerContext, span),
         startTime: process.hrtime.bigint(),
         histogram: requestDurationHistogram,
+        method: traced.method,
+        routeTemplate: traced.routeTemplate,
+        path: traced.path,
       });
       // Deprecated alias kept for consumers that reimplemented the accessor
       // (`req.tracerSpanApi` before 1.1.0); use OTelRequestSpan(req) instead.
@@ -838,7 +876,9 @@ function getRequestPath(url: string): string {
 
 function isClientError(error: Error): boolean {
   const statusCode = (error as { statusCode?: unknown }).statusCode;
-  return typeof statusCode === "number" && statusCode < 500;
+  return (
+    typeof statusCode === "number" && statusCode >= 400 && statusCode < 500
+  );
 }
 
 /**
