@@ -235,6 +235,66 @@ describe("request filtering", () => {
     expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
   });
 
+  test("traces an encoded prefix segment via its decoded route", async () => {
+    const { app, mockTracer, mockSpan } = buildApp();
+    const res = await app.inject({ method: "GET", url: "/%61pi/test" });
+    expect(res.statusCode).toBe(200);
+    expect(mockTracer.startSpan).toHaveBeenCalledWith(
+      "GET-/api/test",
+      undefined,
+      { kind: SpanKind.SERVER },
+    );
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "url.path",
+      "/%61pi/test",
+    );
+  });
+
+  test("traces an encoded-slash target that decodes under rootApiPath", async () => {
+    const { app, mockTracer, mockSpan } = buildApp();
+    const res = await app.inject({ method: "GET", url: "/api%2Ftest" });
+    expect(res.statusCode).toBe(404);
+    expect(mockTracer.startSpan).toHaveBeenCalledWith(
+      "GET-/api_2Ftest",
+      undefined,
+      { kind: SpanKind.SERVER },
+    );
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "url.path",
+      "/api%2Ftest",
+    );
+  });
+
+  test("does not trace an encoded target decoding outside rootApiPath", async () => {
+    const { app, mockTracer } = buildApp();
+    await app.inject({ method: "GET", url: "/%61piary/x" });
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+  });
+
+  test("handles malformed percent-encoding fail-open", async () => {
+    const mockSpan = createMockSpan();
+    const mockTracer = createMockTracer(mockSpan);
+    const mockLogger = createMockLogger();
+    const app = Fastify();
+    app.get("/api/test", async () => ({ ok: true }));
+    // Fastify rejects a malformed target before hooks run, so simulate a URL
+    // rewritten by an earlier hook (the only way it reaches the boundary check).
+    app.addHook("onRequest", async (req) => {
+      req.raw.url = "/api%2";
+    });
+    StandardTracerFastifyRegisterHooks(
+      app,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      mockTracer as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      mockLogger as any,
+      {},
+    );
+    const res = await app.inject({ method: "GET", url: "/api/test" });
+    expect(res.statusCode).toBe(200);
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+  });
+
   test("skips requests matching exact ignoreList", async () => {
     const { app, mockTracer } = buildApp({ ignoreList: ["GET-/api/test"] });
     await app.inject({ method: "GET", url: "/api/test" });
