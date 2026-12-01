@@ -1,6 +1,6 @@
 {
   "name": "@devopsplaybook.io/otel-utils-fastify",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "description": "Utility to simplify integration with Open Telemetry for Fastify API Server",
   "keywords": [
     "Open Telemetry",
@@ -9,7 +9,7 @@
     "Logs",
     "Metrics"
   ],
-  "license": "ISC",
+  "license": "MIT",
   "author": "Didier Hoarau",
   "repository": "git+https://github.com/devopsplaybook-io/otel-utils-fastify.git",
   "homepage": "https://github.com/devopsplaybook-io/otel-utils-fastify#readme",
