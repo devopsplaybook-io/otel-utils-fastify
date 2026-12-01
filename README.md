@@ -10,10 +10,10 @@ npm install @devopsplaybook.io/otel-utils-fastify
 
 Peer dependencies that must be installed and configured in the consuming project:
 
-| Peer dependency                 | Version  |
-| ------------------------------- | -------- |
-| `@devopsplaybook.io/otel-utils` | `^1.9.1` |
-| `fastify`                       | `^5.0.0` |
+| Peer dependency                 | Version   |
+| ------------------------------- | --------- |
+| `@devopsplaybook.io/otel-utils` | `^1.14.5` |
+| `fastify`                       | `^5.0.0`  |
 
 Requires Node.js >= 22.
 
@@ -278,6 +278,12 @@ onResponse / onError / onRequestAbort / onTimeout
 
 The span, context, start time, captured normalized method, route template and path, and owning histogram are stored in one per-request state record in a `WeakMap` rather than as properties on the request object, avoiding type pollution and allowing natural garbage collection. `onResponse` reuses the captured method and route template so the span and the metric always derive `http.route` identically. The `tracerSpanApi` alias is set to `undefined` when the span ends (it is a plain property, so it must be cleaned up explicitly).
 
+## Documentation and metadata changes in 1.13.0
+
+- Corrected the README peer-dependency table: `@devopsplaybook.io/otel-utils` is `^1.14.5`, matching `package.json` (the table still showed `^1.9.1`).
+- Corrected the `package.json` `license` field from `"ISC"` to `"MIT"` so the npm metadata matches the MIT `LICENSE` file. The `LICENSE` text is unchanged and is still shipped in the published package.
+- No runtime behaviour change.
+
 ## Bug fixes in 1.12.0
 
 - **The duration metric now carries `error.type` for every thrown error.** Previously `http.server.request.duration` only gained `error.type` for 5xx responses, so a thrown error that Fastify answered with a 4xx (or a custom error handler answered with a 2xx/3xx) was visible as `ERROR` + `error.type` in traces but not in the metric. The metric now mirrors the span's `error.type` for any error recorded by `onError`, regardless of the status code, and still records `http.response.status_code`. Returned 5xx responses without a thrown error keep the status-code default (`"500"`). This adds attribute values to the existing histogram; **no new metric** and no new instrument.
@@ -287,7 +293,7 @@ The span, context, start time, captured normalized method, route template and pa
 
 ## Documentation and dependency changes in 1.11.0
 
-- Aligned the peer-dependency table with `package.json`: `@devopsplaybook.io/otel-utils` is `^1.9.1` (it was still documented as `^1.3.0`).
+- Aligned the peer-dependency table with `package.json` (it was still documented as `^1.3.0`); the current range is maintained in [Installation](#installation).
 - Corrected the dependency table: the `Span` type comes from the declared `@opentelemetry/sdk-trace` dependency; `@opentelemetry/sdk-trace-base` is only transitive.
 - Removed version-anchored wording from the server-address, 1.3.0 peer and 1.7.0 metric notes, so they describe the current code and the deviations that remain: the `<SERVICE_ID>.` metric prefix (opt out with `unprefixedMetricName`), the legacy default span-name format (`spanNameFormat: "semconv"` opt-in) and the `"path"` fallback for unmatched routes (`unmatchedRouteSpanName: "method"` recommended).
 - Lockfile-only dependency refresh (no declared range changed): `fast-uri` 4.2.1 → 4.2.3 and its nested 3.1.8 copies → 3.1.9, `babel-plugin-istanbul` 8.0.0 → 8.0.2. `npm audit --omit=dev` reports 0 vulnerabilities; the remaining advisories are confined to the Jest 30 development chain, which has no non-breaking fix.
