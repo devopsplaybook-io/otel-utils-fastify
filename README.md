@@ -12,7 +12,7 @@ Peer dependencies that must be installed and configured in the consuming project
 
 | Peer dependency                 | Version   |
 | ------------------------------- | --------- |
-| `@devopsplaybook.io/otel-utils` | `^1.14.5` |
+| `@devopsplaybook.io/otel-utils` | `^1.17.1` |
 | `fastify`                       | `^5.0.0`  |
 
 Requires Node.js >= 22.
