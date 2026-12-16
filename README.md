@@ -390,3 +390,5 @@ npm run lint     # oxlint index.ts src && prettier --check .
 npm run format   # prettier --write .
 npm test         # jest --coverage (coverage thresholds enforced)
 ```
+
+`jest.setup.ts` clears ambient config/integration environment variables (`OPENTELEMETRY_*`, `OTEL_*`, `PLANNER_*`, `NOTIFICATIONS_*`, `KUBERNETES_WEB_TOKEN_*`, `GH_TOKEN*`, `GITHUB_TOKEN*`, `GIT_*`, `DATA_DIR`, `CONFIG_FILE`) before the suite and before each test so tests are hermetic regardless of the caller shell. The scrub is duplicated locally to avoid a dependency cycle with `common-utils`. OTel exporters are suppressed in `NODE_ENV=test` by `otel-utils` unless a test explicitly opts in with `OPENTELEMETRY_TEST_EXPORT=true`.

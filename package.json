@@ -1,6 +1,6 @@
 {
   "name": "@devopsplaybook.io/otel-utils-fastify",
-  "version": "1.14.2",
+  "version": "1.15.0",
   "description": "Utility to simplify integration with Open Telemetry for Fastify API Server",
   "keywords": [
     "Open Telemetry",
@@ -37,7 +37,7 @@
     "test": "jest --coverage"
   },
   "peerDependencies": {
-    "@devopsplaybook.io/otel-utils": "^1.17.2",
+    "@devopsplaybook.io/otel-utils": "^1.22.0",
     "fastify": "^5.0.0"
   },
   "dependencies": {
@@ -47,7 +47,7 @@
     "@opentelemetry/semantic-conventions": "^1.45.0"
   },
   "devDependencies": {
-    "@devopsplaybook.io/otel-utils": "^1.17.2",
+    "@devopsplaybook.io/otel-utils": "^1.22.0",
     "@opentelemetry/context-async-hooks": "^3.1.2",
     "@opentelemetry/sdk-metrics": "^3.1.2",
     "@swc/core": "^1.16.30",
