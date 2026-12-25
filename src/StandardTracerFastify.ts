@@ -43,6 +43,7 @@ const HTTP_METHOD_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const IPV6_BRACKET_RE = /^\[(.+)\]$/;
 const SEMCONV_UNKNOWN_METHOD_SPAN_NAME = "HTTP";
 const DEFAULT_ROOT_API_PATH = "/api";
+const DEFAULT_SLOW_LIST_THRESHOLD_MS = 100;
 const INTERNAL_URL_BASE = "http://internal";
 
 const HTTP_SERVER_REQUEST_DURATION_UNIT = "s";
@@ -74,14 +75,28 @@ type SpanNameFormat = "legacy" | "semconv";
 type UnmatchedRouteSpanName = "path" | "method";
 
 interface RequestState {
-  span: Span;
-  context: Context;
+  // Undefined while a slow-list request is deferred (no span exists yet);
+  // filled when the request is materialized (slow, 5xx, thrown error, abort
+  // or timeout). Eager requests always have both from `onRequest`.
+  span?: Span;
+  context?: Context;
   startTime: bigint;
+  // Wall-clock request start, used to backdate a materialized slow-list span.
+  // Only captured for deferred requests.
+  startTimeDate?: Date;
+  // Incoming W3C trace context extracted from the request headers; a
+  // materialized slow-list span is created inside it so it stays parented to
+  // the caller span when the request carries a `traceparent`.
+  callerContext: Context;
+  // True while the request matched `slowList`/`slowListPrefix`/`slowListSuffix`
+  // and no span has been materialized yet.
+  deferred: boolean;
+  spanName: string;
   errorType?: string;
   histogram?: Histogram;
-  // Captured by the registration that created the span so that endSpan and the
-  // metric-adoption path never re-derive (and can never disagree on) the
-  // normalized method, route template and path.
+  // Captured by the registration that created the span (or deferred state) so
+  // that endSpan and the metric-adoption path never re-derive (and can never
+  // disagree on) the normalized method, route template and path.
   method: string;
   routeTemplate?: string;
   path: string;
@@ -89,7 +104,8 @@ interface RequestState {
 
 // One record per traced request. The span (and its context and start time) is
 // created by the first registration in hook execution order that traces the
-// request; the histogram is filled by the first such registration that has a
+// request (slow-list requests start as a deferred state without a span); the
+// histogram is filled by the first such registration that has a
 // `standardMeter`, so an observation is never attributed to a registration
 // that does not trace the request.
 const requestStates = new WeakMap<FastifyRequest, RequestState>();
@@ -167,6 +183,39 @@ export interface StandardTracerFastifyRegisterHooksOptions {
    * Example: `["/health", "/metrics"]` ignores all methods targeting those paths.
    */
   ignoreListSuffix?: string[];
+  /**
+   * Span names to trace **only when interesting** (slow-list). Matching
+   * requests create no span and no request context in `onRequest`
+   * (`OTelRequestSpan(req)`/`OTelRequestContext(req)` stay `undefined` in
+   * handlers); a backdated `SpanKind.SERVER` span is materialized only when
+   * the request takes at least `slowThresholdMs`, returns a 5xx response,
+   * throws an error, is aborted or times out. The
+   * `http.server.request.duration` histogram is still recorded for every
+   * slow-list request. Entries are trimmed and normalized like ignore lists
+   * for the selected `spanNameFormat`; invalid entries are ignored with a
+   * warning. Ignore lists take precedence: a request matching both an ignore
+   * list and a slow list is not traced at all (no span, no metric).
+   */
+  slowList?: string[];
+  /**
+   * Slow-list entries matched when the span name **starts with** any of these
+   * strings (native `startsWith`), instead of exact matches. Same
+   * normalization and precedence rules as {@link slowList}.
+   */
+  slowListPrefix?: string[];
+  /**
+   * Slow-list entries matched when the span name **ends with** any of these
+   * strings (native `endsWith`). Same normalization and precedence rules as
+   * {@link slowList}.
+   */
+  slowListSuffix?: string[];
+  /**
+   * Minimum request duration (milliseconds) for a slow-list request to
+   * materialize its backdated span. Default `100`. Invalid values (negative,
+   * non-finite or non-number) warn and fall back to `100`. Has no effect on
+   * requests that are not on the slow list.
+   */
+  slowThresholdMs?: number;
   /**
    * Span-name policy for requests that did not match a route (e.g. 404s) in
    * the default `"legacy"` span-name format. Ignored with
@@ -291,7 +340,15 @@ export interface StandardTracerFastifyRegisterHooksOptions {
  *   does not match, against its percent-decoded form; malformed encoding falls
  *   back to the raw path (fail-open).
  * - Additional filtering via `ignoreList` (exact), `ignoreListPrefix`, `ignoreListSuffix`
- *   — checked in that order with short-circuit evaluation.
+ *   — checked in that order with short-circuit evaluation. Ignore lists take
+ *   precedence over slow lists.
+ * - Slow-list requests (`slowList`, `slowListPrefix`, `slowListSuffix`) are
+ *   traced lazily: `onRequest` creates no span and no request context; a
+ *   backdated `SpanKind.SERVER` span is materialized (parented to the
+ *   extracted caller context) only when the request takes at least
+ *   `slowThresholdMs` (default 100 ms), returns a 5xx response, throws an
+ *   error, is aborted or times out. The `http.server.request.duration`
+ *   histogram is still recorded for every slow-list request.
  *
  * Register the hooks **once**, at the root of the Fastify instance: a second
  * registration on the same instance or on an encapsulated child of an
@@ -373,7 +430,30 @@ export function StandardTracerFastifyRegisterHooks(
     spanNameFormat,
     warn,
   );
+  const slowList = normalizeIgnoreList(
+    options?.slowList,
+    "slowList",
+    spanNameFormat,
+    warn,
+  );
+  const slowListPrefix = normalizeIgnoreList(
+    options?.slowListPrefix,
+    "slowListPrefix",
+    spanNameFormat,
+    warn,
+  );
+  const slowListSuffix = normalizeIgnoreList(
+    options?.slowListSuffix,
+    "slowListSuffix",
+    spanNameFormat,
+    warn,
+  );
+  const slowThresholdMs = resolveSlowThresholdMs(
+    options?.slowThresholdMs,
+    warn,
+  );
   const ignoreListSet = new Set(ignoreList);
+  const slowListSet = new Set(slowList);
   const {
     histogramOptions,
     standardMeter,
@@ -426,6 +506,7 @@ export function StandardTracerFastifyRegisterHooks(
     path: string;
     routeTemplate?: string;
     method: string;
+    deferred: boolean;
   }
 
   // The raw path is checked first so the common case never decodes. Only when
@@ -447,6 +528,77 @@ export function StandardTracerFastifyRegisterHooks(
     ignoreListSet.has(spanName) ||
     ignoreListPrefix.some((p) => spanName.startsWith(p)) ||
     ignoreListSuffix.some((s) => spanName.endsWith(s));
+
+  const isSpanNameSlowListed = (spanName: string): boolean =>
+    slowListSet.has(spanName) ||
+    slowListPrefix.some((p) => spanName.startsWith(p)) ||
+    slowListSuffix.some((s) => spanName.endsWith(s));
+
+  // Creates the SERVER span inside the extracted caller context so it becomes
+  // a child of the caller span when the request carries a `traceparent` (or a
+  // root span otherwise). `startTime` is only passed when materializing a
+  // deferred slow-list span so eager spans keep their historical options.
+  const startServerSpan = (
+    spanName: string,
+    callerContext: Context,
+    startTime?: Date,
+  ): Span =>
+    context.with(callerContext, () =>
+      standardTracer.startSpan(spanName, undefined, {
+        kind: SpanKind.SERVER,
+        ...(startTime ? { startTime } : {}),
+      }),
+    );
+
+  const applyRequestAttributes = (
+    span: Span,
+    req: FastifyRequest,
+    info: { method: string; path: string; routeTemplate?: string },
+  ): void => {
+    span.setAttribute(ATTR_HTTP_REQUEST_METHOD, info.method);
+    if (info.method === HTTP_REQUEST_METHOD_VALUE_OTHER) {
+      span.setAttribute(ATTR_HTTP_REQUEST_METHOD_ORIGINAL, req.method);
+    }
+    span.setAttribute(ATTR_URL_PATH, info.path);
+    span.setAttribute(ATTR_URL_SCHEME, req.protocol);
+    if (req.hostname) {
+      span.setAttribute(
+        ATTR_SERVER_ADDRESS,
+        normalizeServerAddress(req.hostname),
+      );
+    }
+    if (req.port !== null) {
+      span.setAttribute(ATTR_SERVER_PORT, req.port);
+    }
+    span.setAttribute(ATTR_NETWORK_PROTOCOL_VERSION, req.raw.httpVersion);
+    if (info.routeTemplate) {
+      span.setAttribute(ATTR_HTTP_ROUTE, info.routeTemplate);
+    }
+  };
+
+  // Materializes a deferred slow-list request: creates the backdated SERVER
+  // span (start time = request start, parented to the extracted caller
+  // context), records the standard request attributes and exposes the span
+  // through the request state.
+  const materializeDeferredSpan = (
+    req: FastifyRequest,
+    state: RequestState,
+  ): Span => {
+    const callerContext = state.callerContext;
+    const span = startServerSpan(
+      state.spanName,
+      callerContext,
+      state.startTimeDate,
+    );
+    applyRequestAttributes(span, req, state);
+    state.span = span;
+    state.context = trace.setSpan(callerContext, span);
+    state.deferred = false;
+    // Deprecated alias kept for consumers that reimplemented the accessor
+    // (`req.tracerSpanApi` before 1.1.0); use OTelRequestSpan(req) instead.
+    (req as FastifyRequestWithSpanAlias).tracerSpanApi = span;
+    return span;
+  };
 
   // Returns the span identity for a request this registration would trace, or
   // `undefined` when the request is filtered out. Used both by span creation
@@ -472,7 +624,15 @@ export function StandardTracerFastifyRegisterHooks(
     if (isSpanNameIgnored(spanName)) {
       return undefined;
     }
-    return { spanName, path, routeTemplate, method };
+    // Ignore lists take precedence: only requests that are actually traced
+    // reach the slow-list check.
+    return {
+      spanName,
+      path,
+      routeTemplate,
+      method,
+      deferred: isSpanNameSlowListed(spanName),
+    };
   };
 
   // Does this registration trace a request already traced by another one?
@@ -500,7 +660,6 @@ export function StandardTracerFastifyRegisterHooks(
       return;
     }
     const {
-      span,
       startTime,
       histogram,
       method,
@@ -508,29 +667,47 @@ export function StandardTracerFastifyRegisterHooks(
       errorType: recordedErrorType,
     } = state;
     const errorRecorded = recordedErrorType !== undefined;
-    clearRequestState(req);
     try {
-      if (end.errorType) {
-        span.setStatus({ code: SpanStatusCode.ERROR });
-        span.setAttribute(ATTR_ERROR_TYPE, end.errorType);
-      } else if (end.statusCode !== undefined) {
-        // Status policy per the current OTel HTTP semantic conventions for
-        // server spans: leave the status unset for 1xx-4xx, ERROR for 5xx.
-        // A span on which onError already recorded an error is never
-        // downgraded (defense in depth; onError set ERROR already).
-        if (!errorRecorded && end.statusCode >= 500) {
-          span.setStatus({ code: SpanStatusCode.ERROR });
-          // Semconv: returned 5xx responses carry error.type. A specific value
-          // recorded by onError is already set and must not be overwritten.
-          span.setAttribute(ATTR_ERROR_TYPE, String(end.statusCode));
+      // The start time is captured at request start, so a histogram always has
+      // one; the observation belongs to the registration that supplied it.
+      const elapsedNs = process.hrtime.bigint() - startTime;
+      const durationSeconds = Number(elapsedNs) / 1e9;
+      const elapsedMs = Number(elapsedNs) / 1e6;
+      if (state.deferred) {
+        // Slow-list request: materialize a backdated span only when it is
+        // interesting — slow, aborted/timed out, a thrown error (already
+        // materialized by onError) or a 5xx response. Fast 1xx-4xx responses
+        // export no span.
+        const interesting =
+          end.errorType !== undefined ||
+          errorRecorded ||
+          (end.statusCode !== undefined && end.statusCode >= 500) ||
+          elapsedMs >= slowThresholdMs;
+        if (interesting) {
+          materializeDeferredSpan(req, state);
         }
-        span.setAttribute(ATTR_HTTP_RESPONSE_STATUS_CODE, end.statusCode);
+      }
+      const span = state.span;
+      if (span) {
+        if (end.errorType) {
+          span.setStatus({ code: SpanStatusCode.ERROR });
+          span.setAttribute(ATTR_ERROR_TYPE, end.errorType);
+        } else if (end.statusCode !== undefined) {
+          // Status policy per the current OTel HTTP semantic conventions for
+          // server spans: leave the status unset for 1xx-4xx, ERROR for 5xx.
+          // A span on which onError already recorded an error is never
+          // downgraded (defense in depth; onError set ERROR already).
+          if (!errorRecorded && end.statusCode >= 500) {
+            span.setStatus({ code: SpanStatusCode.ERROR });
+            // Semconv: returned 5xx responses carry error.type. A specific
+            // value recorded by onError is already set and must not be
+            // overwritten.
+            span.setAttribute(ATTR_ERROR_TYPE, String(end.statusCode));
+          }
+          span.setAttribute(ATTR_HTTP_RESPONSE_STATUS_CODE, end.statusCode);
+        }
       }
       if (histogram) {
-        // The start time is captured with the span, so a histogram always has
-        // one; the observation belongs to the registration that supplied it.
-        const durationSeconds =
-          Number(process.hrtime.bigint() - startTime) / 1e9;
         const attributes: Record<string, string | number> = {
           [ATTR_HTTP_REQUEST_METHOD]: method,
           [ATTR_URL_SCHEME]: req.protocol,
@@ -556,7 +733,8 @@ export function StandardTracerFastifyRegisterHooks(
         histogram.record(durationSeconds, attributes);
       }
     } finally {
-      span.end();
+      clearRequestState(req);
+      state.span?.end();
     }
   };
 
@@ -588,36 +766,32 @@ export function StandardTracerFastifyRegisterHooks(
         req.headers,
         defaultTextMapGetter,
       );
-      // The span is created inside the extracted context so that it becomes a
-      // child of the caller span when the request carries a `traceparent`.
-      span = context.with(callerContext, () =>
-        standardTracer.startSpan(traced.spanName, undefined, {
-          kind: SpanKind.SERVER,
-        }),
-      );
-      span.setAttribute(ATTR_HTTP_REQUEST_METHOD, traced.method);
-      if (traced.method === HTTP_REQUEST_METHOD_VALUE_OTHER) {
-        span.setAttribute(ATTR_HTTP_REQUEST_METHOD_ORIGINAL, req.method);
+      if (traced.deferred) {
+        // Slow-list request: no span and no context yet. The wall-clock and
+        // monotonic start times are captured now so a materialized span is
+        // backdated to the request start.
+        requestStates.set(req, {
+          deferred: true,
+          startTime: process.hrtime.bigint(),
+          startTimeDate: new Date(),
+          callerContext,
+          spanName: traced.spanName,
+          histogram: requestDurationHistogram,
+          method: traced.method,
+          routeTemplate: traced.routeTemplate,
+          path: traced.path,
+        });
+        return;
       }
-      span.setAttribute(ATTR_URL_PATH, traced.path);
-      span.setAttribute(ATTR_URL_SCHEME, req.protocol);
-      if (req.hostname) {
-        span.setAttribute(
-          ATTR_SERVER_ADDRESS,
-          normalizeServerAddress(req.hostname),
-        );
-      }
-      if (req.port !== null) {
-        span.setAttribute(ATTR_SERVER_PORT, req.port);
-      }
-      span.setAttribute(ATTR_NETWORK_PROTOCOL_VERSION, req.raw.httpVersion);
-      if (traced.routeTemplate) {
-        span.setAttribute(ATTR_HTTP_ROUTE, traced.routeTemplate);
-      }
+      span = startServerSpan(traced.spanName, callerContext);
+      applyRequestAttributes(span, req, traced);
       requestStates.set(req, {
         span,
         context: trace.setSpan(callerContext, span),
         startTime: process.hrtime.bigint(),
+        callerContext,
+        deferred: false,
+        spanName: traced.spanName,
         histogram: requestDurationHistogram,
         method: traced.method,
         routeTemplate: traced.routeTemplate,
@@ -659,7 +833,9 @@ export function StandardTracerFastifyRegisterHooks(
       if (!state) {
         return;
       }
-      const { span } = state;
+      // A thrown error always materializes a deferred slow-list request so the
+      // exception, status and log line carry the (backdated) request span.
+      const span = state.span ?? materializeDeferredSpan(req, state);
       const normalizedError =
         error instanceof Error ? error : new Error(String(error));
       const errorType = getErrorType(normalizedError);
@@ -782,6 +958,22 @@ function resolveUnmatchedRouteSpanName(
     `Invalid unmatchedRouteSpanName "${String(value)}": expected "path" or "method"; falling back to "path".`,
   );
   return "path";
+}
+
+function resolveSlowThresholdMs(
+  value: unknown,
+  warn: (message: string) => void,
+): number {
+  if (value === undefined) {
+    return DEFAULT_SLOW_LIST_THRESHOLD_MS;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    warn(
+      `Invalid slowThresholdMs "${String(value)}": expected a non-negative number; falling back to ${DEFAULT_SLOW_LIST_THRESHOLD_MS}.`,
+    );
+    return DEFAULT_SLOW_LIST_THRESHOLD_MS;
+  }
+  return value;
 }
 
 function normalizeIgnoreList(
