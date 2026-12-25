@@ -70,7 +70,7 @@ const testTracer = {
   startSpan: (
     name: string,
     parentSpan?: Span,
-    options?: { kind?: SpanKind },
+    options?: { kind?: SpanKind; startTime?: Date },
   ): Span => {
     const parentContext = parentSpan
       ? trace.setSpan(otelContext.active(), parentSpan)
@@ -644,7 +644,7 @@ describe("encapsulated duplicate registration", () => {
       startSpan: (
         name: string,
         parentSpan?: Span,
-        options?: { kind?: SpanKind },
+        options?: { kind?: SpanKind; startTime?: Date },
       ): Span => {
         startedSpanNames.push(name);
         return testTracer.startSpan(name, parentSpan, options);
@@ -956,6 +956,284 @@ describe("http.server.request.duration semconv histogram", () => {
     } finally {
       await app.close();
       await harness.shutdown();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slow-list deferred tracing
+// ---------------------------------------------------------------------------
+
+describe("slow-list deferred tracing", () => {
+  function hrMs(hr: [number, number]): number {
+    return hr[0] * 1000 + hr[1] / 1e6;
+  }
+
+  test("a fast slow-list request produces no span but records the histogram", async () => {
+    const { meter, observations } = createRecordingMeter();
+    const app = Fastify();
+    registerHooks(app, {
+      standardMeter: meter,
+      slowList: ["GET-/api/echo"],
+    });
+    app.get("/api/echo", async (req) => ({
+      hasSpan: OTelRequestSpan(req) !== undefined,
+      hasContext: OTelRequestContext(req) !== undefined,
+      hasAlias:
+        (req as unknown as { tracerSpanApi?: unknown }).tracerSpanApi !==
+        undefined,
+    }));
+
+    try {
+      const res = await app.inject({ method: "GET", url: "/api/echo" });
+
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body)).toEqual({
+        hasSpan: false,
+        hasContext: false,
+        hasAlias: false,
+      });
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+      expect(observations).toHaveLength(1);
+      expect(observations[0].attributes).toMatchObject({
+        "http.request.method": "GET",
+        "http.route": "/api/echo",
+        "http.response.status_code": 200,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("a slow slow-list request emits a backdated SERVER span joined to traceparent", async () => {
+    const app = Fastify();
+    registerHooks(app, { slowList: ["GET-/api/slow"], slowThresholdMs: 20 });
+    app.get("/api/slow", async () => {
+      await delay(60);
+      return { ok: true };
+    });
+
+    try {
+      const before = Date.now();
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/slow",
+        headers: { traceparent: TRACEPARENT },
+      });
+      const after = Date.now();
+
+      expect(res.statusCode).toBe(200);
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(1);
+      const [span] = spans;
+      expect(span.name).toBe("GET-/api/slow");
+      expect(span.kind).toBe(SpanKind.SERVER);
+      expect(span.parentSpanContext?.traceId).toBe(CALLER_TRACE_ID);
+      expect(span.parentSpanContext?.spanId).toBe(CALLER_SPAN_ID);
+      expect(span.attributes["http.request.method"]).toBe("GET");
+      expect(span.attributes["url.path"]).toBe("/api/slow");
+      expect(span.attributes["http.route"]).toBe("/api/slow");
+      expect(span.attributes["http.response.status_code"]).toBe(200);
+      expect(span.status.code).not.toBe(SpanStatusCode.ERROR);
+      const startMs = hrMs(span.startTime as unknown as [number, number]);
+      const endMs = hrMs(span.endTime as unknown as [number, number]);
+      expect(startMs).toBeGreaterThanOrEqual(before - 10);
+      expect(startMs).toBeLessThanOrEqual(before + 50);
+      expect(endMs - startMs).toBeGreaterThanOrEqual(40);
+      expect(startMs).toBeLessThanOrEqual(after);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("a returned 5xx slow-list response materializes an ERROR span", async () => {
+    const { meter, observations } = createRecordingMeter();
+    const app = Fastify();
+    registerHooks(app, {
+      standardMeter: meter,
+      slowList: ["GET-/api/server-error"],
+    });
+    app.get("/api/server-error", async (_req, reply) =>
+      reply.code(500).send({ error: "boom" }),
+    );
+
+    try {
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/server-error",
+      });
+
+      expect(res.statusCode).toBe(500);
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(1);
+      const [span] = spans;
+      expect(span.name).toBe("GET-/api/server-error");
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes["error.type"]).toBe("500");
+      expect(span.attributes["http.response.status_code"]).toBe(500);
+      expect(observations).toHaveLength(1);
+      expect(observations[0].attributes["error.type"]).toBe("500");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("a thrown error in a slow-list route materializes an ERROR span", async () => {
+    const { meter, observations } = createRecordingMeter();
+    const app = Fastify();
+    registerHooks(app, {
+      standardMeter: meter,
+      slowList: ["GET-/api/throw"],
+    });
+    app.get("/api/throw", async () => {
+      throw new Error("slow-list boom");
+    });
+
+    try {
+      const res = await app.inject({ method: "GET", url: "/api/throw" });
+
+      expect(res.statusCode).toBe(500);
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(1);
+      const [span] = spans;
+      expect(span.name).toBe("GET-/api/throw");
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes["error.type"]).toBe("Error");
+      expect(span.events.some((e) => e.name === "exception")).toBe(true);
+      expect(span.attributes["http.response.status_code"]).toBe(500);
+      expect(observations).toHaveLength(1);
+      expect(observations[0].attributes["error.type"]).toBe("Error");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("a client abort on a slow-list route materializes an ERROR span", async () => {
+    const app = Fastify();
+    registerHooks(app, {
+      slowList: ["GET-/api/hang"],
+      slowThresholdMs: 10_000,
+    });
+    app.get("/api/hang", async () => new Promise(() => {}));
+    const port = await listen(app);
+    try {
+      await new Promise<void>((resolve) => {
+        const req = http.get(
+          { host: "127.0.0.1", port, path: "/api/hang" },
+          () => resolve(),
+        );
+        req.on("error", () => resolve());
+        setTimeout(() => {
+          req.destroy();
+          resolve();
+        }, 50);
+      });
+
+      await waitFor(() => {
+        expect(exporter.getFinishedSpans().length).toBe(1);
+      });
+      const [span] = exporter.getFinishedSpans();
+      expect(span.name).toBe("GET-/api/hang");
+      expect(span.kind).toBe(SpanKind.SERVER);
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes["error.type"]).toBe("client_abort");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("a connection timeout on a slow-list route materializes an ERROR span", async () => {
+    const app = Fastify({ connectionTimeout: 120 });
+    registerHooks(app, {
+      slowList: ["GET-/api/hang"],
+      slowThresholdMs: 10_000,
+    });
+    app.get("/api/hang", async () => new Promise(() => {}));
+    const port = await listen(app);
+    try {
+      const client = http.get({ host: "127.0.0.1", port, path: "/api/hang" });
+      client.on("error", () => {});
+
+      await waitFor(() => {
+        expect(exporter.getFinishedSpans().length).toBe(1);
+      });
+      const [span] = exporter.getFinishedSpans();
+      expect(span.name).toBe("GET-/api/hang");
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes["error.type"]).toBe("timeout");
+      client.destroy();
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("a fast 4xx slow-list response stays untraced and keeps its histogram", async () => {
+    const { meter, observations } = createRecordingMeter();
+    const app = Fastify();
+    registerHooks(app, {
+      standardMeter: meter,
+      slowList: ["GET-/api/forbidden"],
+    });
+    app.get("/api/forbidden", async (_req, reply) =>
+      reply.code(403).send({ error: "nope" }),
+    );
+
+    try {
+      const res = await app.inject({ method: "GET", url: "/api/forbidden" });
+
+      expect(res.statusCode).toBe(403);
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+      expect(observations).toHaveLength(1);
+      expect(observations[0].attributes["http.response.status_code"]).toBe(403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("invalid slowThresholdMs warns and falls back to 100 ms", async () => {
+    const { logger, warnings } = createRecordingLogger();
+    const app = Fastify();
+    registerHooks(
+      app,
+      { slowList: ["GET-/api/fast"], slowThresholdMs: -1 },
+      logger,
+    );
+    app.get("/api/fast", async () => {
+      await delay(10);
+      return { ok: true };
+    });
+
+    try {
+      const res = await app.inject({ method: "GET", url: "/api/fast" });
+      expect(res.statusCode).toBe(200);
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("slowThresholdMs");
+      expect(warnings[0]).toContain("100");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("semconv slow-list entries match verbatim span names", async () => {
+    const app = Fastify();
+    registerHooks(app, {
+      spanNameFormat: "semconv",
+      slowList: ["GET /api/files/:id"],
+      slowThresholdMs: 0,
+    });
+    app.get("/api/files/:id", async () => ({ ok: true }));
+
+    try {
+      const res = await app.inject({ method: "GET", url: "/api/files/42" });
+
+      expect(res.statusCode).toBe(200);
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(1);
+      expect(spans[0].name).toBe("GET /api/files/:id");
+      expect(spans[0].attributes["http.route"]).toBe("/api/files/:id");
+    } finally {
+      await app.close();
     }
   });
 });

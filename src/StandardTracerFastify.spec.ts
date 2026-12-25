@@ -2276,3 +2276,467 @@ describe("per-request state cleanup", () => {
     expect(captured.alias).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Slow-list deferred tracing
+// ---------------------------------------------------------------------------
+
+describe("slowList option", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  test("creates no span and records the histogram for a fast slow-list request", async () => {
+    const meter = createMockMeter();
+    const { app, mockTracer } = buildApp({
+      slowList: ["GET-/api/test"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      standardMeter: meter as any,
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+    expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+    const [value, attributes] = meter.histogram.record.mock.calls[0];
+    expect(value).toBeGreaterThanOrEqual(0);
+    expect(attributes).toEqual({
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "network.protocol.version": "1.1",
+      "http.route": "/api/test",
+      "http.response.status_code": 200,
+    });
+  });
+
+  test("keeps OTelRequestSpan, OTelRequestContext and the alias undefined in handlers", async () => {
+    const { app, mockTracer } = buildApp({
+      slowList: ["GET-/api/context", "GET-/api/echo"],
+    });
+
+    const contextRes = await app.inject({ method: "GET", url: "/api/context" });
+    expect(JSON.parse(contextRes.body)).toEqual({
+      hasSpan: false,
+      hasAlias: false,
+      aliasEqualsSpan: false,
+      hasContext: false,
+    });
+    const echoRes = await app.inject({ method: "GET", url: "/api/echo" });
+    expect(JSON.parse(echoRes.body)).toEqual({ hasSpan: false });
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+  });
+
+  test("still traces requests that do not match the slow list eagerly", async () => {
+    const { app, mockTracer } = buildApp({
+      slowList: ["GET-/api/test"],
+    });
+
+    await app.inject({ method: "GET", url: "/api/status" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    expect(mockTracer.startSpan).toHaveBeenCalledWith(
+      "GET-/api/status",
+      undefined,
+      { kind: SpanKind.SERVER },
+    );
+  });
+
+  test("matches slowListPrefix entries", async () => {
+    const { app, mockTracer } = buildApp({
+      slowListPrefix: ["GET-/api/f"],
+    });
+
+    await app.inject({ method: "GET", url: "/api/files/123" });
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+
+    await app.inject({ method: "GET", url: "/api/test" });
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+  });
+
+  test("matches slowListSuffix entries", async () => {
+    const { app, mockTracer } = buildApp({
+      slowListSuffix: ["/test"],
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+
+    await app.inject({ method: "GET", url: "/api/pub/health" });
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+  });
+
+  test("normalizes slow-list entries for the legacy format", async () => {
+    const { app, mockTracer } = buildApp({
+      slowList: ["  GET-/api/files/:id  "],
+    });
+
+    await app.inject({ method: "GET", url: "/api/files/123" });
+
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+  });
+
+  test("normalizes slow-list entries for the semconv format", async () => {
+    const { app, mockTracer } = buildApp({
+      spanNameFormat: "semconv",
+      slowList: ["GET /api/files/:id"],
+    });
+
+    await app.inject({ method: "GET", url: "/api/files/123" });
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+
+    // Sanitization keeps semconv names verbatim (control chars stripped).
+    await app.inject({ method: "GET", url: "/api/error-test" });
+    expect(mockTracer.startSpan).toHaveBeenCalledWith(
+      "GET /api/error-test",
+      undefined,
+      { kind: SpanKind.SERVER },
+    );
+  });
+
+  test("ignore lists take precedence over the slow list", async () => {
+    const meter = createMockMeter();
+    const { app, mockTracer } = buildApp({
+      slowList: ["GET-/api/test"],
+      ignoreList: ["GET-/api/test"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      standardMeter: meter as any,
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+    expect(meter.histogram.record).not.toHaveBeenCalled();
+  });
+
+  test("ignore prefixes take precedence over the slow list even on errors", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      slowList: ["GET-/api/error-test"],
+      ignoreListPrefix: ["GET-/api/error"],
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/error-test" });
+
+    expect(res.statusCode).toBe(500);
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+    const moduleLogger = mockLogger.createModuleLogger.mock.results[0].value;
+    expect(moduleLogger.error).not.toHaveBeenCalled();
+  });
+
+  test("materializes a backdated SERVER span when the request is slow", async () => {
+    const meter = createMockMeter();
+    const before = Date.now();
+    const { app, mockTracer, mockSpan } = buildApp({
+      slowList: ["GET-/api/test"],
+      slowThresholdMs: 0,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      standardMeter: meter as any,
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    const [name, parent, options] = mockTracer.startSpan.mock.calls[0];
+    expect(name).toBe("GET-/api/test");
+    expect(parent).toBeUndefined();
+    expect(options.kind).toBe(SpanKind.SERVER);
+    expect(options.startTime).toBeInstanceOf(Date);
+    expect(options.startTime.getTime()).toBeGreaterThanOrEqual(before - 5);
+    expect(options.startTime.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "http.request.method",
+      "GET",
+    );
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith("url.path", "/api/test");
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith("url.scheme", "http");
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "network.protocol.version",
+      "1.1",
+    );
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "http.route",
+      "/api/test",
+    );
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "http.response.status_code",
+      200,
+    );
+    expect(mockSpan.setStatus).not.toHaveBeenCalled();
+    expect(mockSpan.end).toHaveBeenCalledTimes(1);
+    expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+  });
+
+  test("materializes a slow-list span with every standard attribute", async () => {
+    const { app, mockTracer, mockSpan } = buildApp(
+      {
+        slowList: ["GET-/api/files/_id"],
+        slowThresholdMs: 0,
+      },
+      { trustProxy: true },
+    );
+
+    await app.inject({ method: "GET", url: "/api/files/123?x=1" });
+
+    const [, , options] = mockTracer.startSpan.mock.calls[0];
+    expect(options.startTime).toBeInstanceOf(Date);
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "http.request.method",
+      "GET",
+    );
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "url.path",
+      "/api/files/123",
+    );
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "http.route",
+      "/api/files/:id",
+    );
+    expect(mockSpan.end).toHaveBeenCalledTimes(1);
+  });
+
+  test("materializes an ERROR span on a returned 5xx response by default threshold", async () => {
+    const { app, mockTracer, mockSpan } = buildApp({
+      slowList: ["GET-/api/server-error"],
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/server-error" });
+
+    expect(res.statusCode).toBe(500);
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    const [name, , options] = mockTracer.startSpan.mock.calls[0];
+    expect(name).toBe("GET-/api/server-error");
+    expect(options.kind).toBe(SpanKind.SERVER);
+    expect(options.startTime).toBeInstanceOf(Date);
+    expect(mockSpan.setStatus).toHaveBeenCalledWith({
+      code: SpanStatusCode.ERROR,
+    });
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith("error.type", "500");
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "http.response.status_code",
+      500,
+    );
+    expect(mockSpan.end).toHaveBeenCalledTimes(1);
+  });
+
+  test("leaves a fast 4xx slow-list response untraced but records the histogram", async () => {
+    const meter = createMockMeter();
+    const { app, mockTracer } = buildApp({
+      slowList: ["GET-/api/status"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      standardMeter: meter as any,
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/status" });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+    expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+    const [, attributes] = meter.histogram.record.mock.calls[0];
+    expect(attributes).toEqual({
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "network.protocol.version": "1.1",
+      "http.route": "/api/status",
+      "http.response.status_code": 400,
+    });
+  });
+
+  test("materializes an ERROR span on a thrown 4xx error", async () => {
+    const meter = createMockMeter();
+    const { app, mockTracer, mockSpan, mockLogger } = buildApp({
+      slowList: ["GET-/api/forbidden"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      standardMeter: meter as any,
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/forbidden" });
+
+    expect(res.statusCode).toBe(403);
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    const [name, , options] = mockTracer.startSpan.mock.calls[0];
+    expect(name).toBe("GET-/api/forbidden");
+    expect(options.startTime).toBeInstanceOf(Date);
+    expect(mockSpan.setStatus).toHaveBeenCalledWith({
+      code: SpanStatusCode.ERROR,
+    });
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith("error.type", "Error");
+    expect(mockSpan.recordException).toHaveBeenCalledTimes(1);
+    expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+      "http.response.status_code",
+      403,
+    );
+    expect(mockSpan.end).toHaveBeenCalledTimes(1);
+    const moduleLogger = mockLogger.createModuleLogger.mock.results[0].value;
+    expect(moduleLogger.warn).toHaveBeenCalledTimes(1);
+    const [, attributes] = meter.histogram.record.mock.calls[0];
+    expect(attributes).toEqual({
+      "http.request.method": "GET",
+      "url.scheme": "http",
+      "network.protocol.version": "1.1",
+      "http.route": "/api/forbidden",
+      "http.response.status_code": 403,
+      "error.type": "Error",
+    });
+  });
+
+  test("materializes an ERROR span and logs at error level on a thrown 5xx error", async () => {
+    const { app, mockTracer, mockSpan, mockLogger } = buildApp({
+      slowList: ["GET-/api/error-test"],
+    });
+
+    const res = await app.inject({ method: "GET", url: "/api/error-test" });
+
+    expect(res.statusCode).toBe(500);
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    expect(mockSpan.setStatus).toHaveBeenCalledWith({
+      code: SpanStatusCode.ERROR,
+    });
+    expect(mockSpan.recordException).toHaveBeenCalledTimes(1);
+    expect(mockSpan.end).toHaveBeenCalledTimes(1);
+    const moduleLogger = mockLogger.createModuleLogger.mock.results[0].value;
+    expect(moduleLogger.error).toHaveBeenCalledTimes(1);
+  });
+
+  test("materializes an ERROR span on client abort regardless of the threshold", async () => {
+    const { app, mockTracer, mockSpan } = buildApp(
+      { slowList: ["GET-/api/hang"], slowThresholdMs: 10_000 },
+      undefined,
+    );
+    const port = await listen(app);
+    try {
+      await new Promise<void>((resolve) => {
+        const req = http.get(
+          { host: "127.0.0.1", port, path: "/api/hang" },
+          () => resolve(),
+        );
+        req.on("error", () => resolve());
+        setTimeout(() => {
+          req.destroy();
+          resolve();
+        }, 50);
+      });
+      await waitFor(() => {
+        expect(mockSpan.end).toHaveBeenCalledTimes(1);
+      });
+      expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+      const [name, , options] = mockTracer.startSpan.mock.calls[0];
+      expect(name).toBe("GET-/api/hang");
+      expect(options.startTime).toBeInstanceOf(Date);
+      expect(mockSpan.setStatus).toHaveBeenCalledWith({
+        code: SpanStatusCode.ERROR,
+      });
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+        "error.type",
+        "client_abort",
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("materializes an ERROR span on connection timeout regardless of the threshold", async () => {
+    const { app, mockTracer, mockSpan } = buildApp(
+      { slowList: ["GET-/api/hang"], slowThresholdMs: 10_000 },
+      { connectionTimeout: 100 },
+    );
+    const port = await listen(app);
+    try {
+      const client = http.get({ host: "127.0.0.1", port, path: "/api/hang" });
+      client.on("error", () => {});
+      await waitFor(() => {
+        expect(mockSpan.end).toHaveBeenCalledTimes(1);
+      });
+      expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+      expect(mockSpan.setStatus).toHaveBeenCalledWith({
+        code: SpanStatusCode.ERROR,
+      });
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+        "error.type",
+        "timeout",
+      );
+      client.destroy();
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("accepts slowThresholdMs 0 without warning and forces materialization", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      slowList: ["GET-/api/test"],
+      slowThresholdMs: 0,
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    expect(warningsOf(mockLogger)).toEqual([]);
+  });
+
+  test("warns and falls back to 100 ms for an invalid slowThresholdMs", async () => {
+    for (const invalid of [-1, NaN, Infinity, "100", null]) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const { app, mockTracer, mockLogger } = buildApp({
+        slowList: ["GET-/api/test"],
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        slowThresholdMs: invalid as any,
+      });
+      await app.inject({ method: "GET", url: "/api/test" });
+      expect(mockTracer.startSpan).not.toHaveBeenCalled();
+      const warnings = warningsOf(mockLogger);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("slowThresholdMs");
+      expect(warnings[0]).toContain("100");
+      await app.close();
+    }
+  });
+
+  test("warns and ignores invalid slow-list options", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      slowList: "GET-/api/test" as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      slowListPrefix: [42, "", "  ", "GET-/api/f"] as any,
+    });
+
+    await app.inject({ method: "GET", url: "/api/files/123" });
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+
+    await app.inject({ method: "GET", url: "/api/test" });
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+
+    const warnings = warningsOf(mockLogger);
+    expect(
+      warnings.some((w) => w.includes('Invalid slowList "GET-/api/test"')),
+    ).toBe(true);
+    expect(
+      warnings.some((w) => w.includes("Invalid slowListPrefix entry")),
+    ).toBe(true);
+  });
+
+  test("materializes the span only once when a slow-list request errors then responds", async () => {
+    const { app, mockTracer, mockSpan } = buildApp({
+      slowList: ["GET-/api/error-test"],
+    });
+
+    await app.inject({ method: "GET", url: "/api/error-test" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    expect(mockSpan.end).toHaveBeenCalledTimes(1);
+    expect(mockSpan.recordException).toHaveBeenCalledTimes(1);
+  });
+
+  test("clears deferred request state after a fast slow-list response", async () => {
+    const { app } = buildApp({ slowList: ["GET-/api/test"] });
+    const captured: { span?: unknown; context?: unknown } = {};
+    app.addHook("onResponse", async (req) => {
+      captured.span = OTelRequestSpan(req);
+      captured.context = OTelRequestContext(req);
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(captured.span).toBeUndefined();
+    expect(captured.context).toBeUndefined();
+  });
+});
