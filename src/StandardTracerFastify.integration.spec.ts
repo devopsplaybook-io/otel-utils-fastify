@@ -24,6 +24,7 @@ import {
   TracerProvider,
 } from "@opentelemetry/sdk-trace";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { sanitizeSpanName } from "@devopsplaybook.io/otel-utils";
 import type {
   StandardLogger,
   StandardMeter,
@@ -64,18 +65,31 @@ const sdkTracer = provider.getTracer("otel-utils-fastify-integration");
  * `StandardTracer` builds its own provider and exporter (making an
  * `InMemorySpanExporter` impossible to inject); its own semantics are covered
  * by the `otel-utils` test suite. The hooks only rely on the
- * `startSpan(name, parentSpan?, options?)` contract, mirrored here.
+ * `startSpan(name, parentSpan?, options?)` contract, including span-name
+ * sanitisation: names are sanitised with `sanitizeSpanName` unless the caller
+ * passes `sanitizeSpanName: false`, in which case they are kept verbatim.
  */
 const testTracer = {
   startSpan: (
     name: string,
     parentSpan?: Span,
-    options?: { kind?: SpanKind; startTime?: Date },
+    options?: {
+      kind?: SpanKind;
+      startTime?: Date;
+      sanitizeSpanName?: boolean;
+    },
   ): Span => {
+    const { sanitizeSpanName: shouldSanitize = true, ...spanOptions } =
+      options ?? {};
+    const spanName = shouldSanitize ? sanitizeSpanName(name) : name;
     const parentContext = parentSpan
       ? trace.setSpan(otelContext.active(), parentSpan)
       : otelContext.active();
-    return sdkTracer.startSpan(name, options, parentContext) as unknown as Span;
+    return sdkTracer.startSpan(
+      spanName,
+      options ? spanOptions : undefined,
+      parentContext,
+    ) as unknown as Span;
   },
 };
 
@@ -513,13 +527,15 @@ describe("HTTP server span attributes", () => {
     const res = await app.inject({ method: "GET", url: "/api/files/123" });
     expect(res.statusCode).toBe(200);
 
-    const span = exporter
-      .getFinishedSpans()
-      .find((s) => s.name === "GET /api/files/:id");
+    const finished = exporter.getFinishedSpans();
+    const span = finished.find((s) => s.name === "GET /api/files/:id");
     expect(span).toBeDefined();
     expect(span!.attributes["http.route"]).toBe("/api/files/:id");
     expect(span!.attributes["url.path"]).toBe("/api/files/123");
     expect(span!.attributes["http.request.method"]).toBe("GET");
+    // Regression guard: the peer's default sanitisation must not mangle the
+    // semconv span name.
+    expect(finished.some((s) => s.name === "GET_/api/files/_id")).toBe(false);
   });
 
   test("strips IPv6 brackets from server.address", async () => {
