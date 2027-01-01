@@ -1139,6 +1139,89 @@ describe("span ending on abort and timeout", () => {
       await app.close();
     }
   });
+
+  test("keeps a specific error.type when a client abort arrives after onError", async () => {
+    const meter = createMockMeter();
+    const { app, mockSpan } = buildApp({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      standardMeter: meter as any,
+    });
+    app.setErrorHandler(() => new Promise(() => {}));
+    const port = await listen(app);
+    try {
+      const client = http.get({
+        host: "127.0.0.1",
+        port,
+        path: "/api/validation-error",
+      });
+      client.on("error", () => {});
+      await waitFor(() => {
+        expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+          "error.type",
+          "FST_ERR_VALIDATION",
+        );
+      });
+      client.destroy();
+      await waitFor(() => {
+        expect(mockSpan.end).toHaveBeenCalledTimes(1);
+      });
+      expect(mockSpan.setStatus).toHaveBeenCalledWith({
+        code: SpanStatusCode.ERROR,
+      });
+      expect(mockSpan.setAttribute).not.toHaveBeenCalledWith(
+        "error.type",
+        "client_abort",
+      );
+      expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+      const [, attributes] = meter.histogram.record.mock.calls[0];
+      expect(attributes["error.type"]).toBe("FST_ERR_VALIDATION");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("keeps a specific error.type when a timeout arrives after onError", async () => {
+    const meter = createMockMeter();
+    const { app, mockSpan } = buildApp(
+      {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        standardMeter: meter as any,
+      },
+      { connectionTimeout: 150 },
+    );
+    app.setErrorHandler(() => new Promise(() => {}));
+    const port = await listen(app);
+    try {
+      const client = http.get({
+        host: "127.0.0.1",
+        port,
+        path: "/api/validation-error",
+      });
+      client.on("error", () => {});
+      await waitFor(() => {
+        expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+          "error.type",
+          "FST_ERR_VALIDATION",
+        );
+      });
+      await waitFor(() => {
+        expect(mockSpan.end).toHaveBeenCalledTimes(1);
+      });
+      expect(mockSpan.setStatus).toHaveBeenCalledWith({
+        code: SpanStatusCode.ERROR,
+      });
+      expect(mockSpan.setAttribute).not.toHaveBeenCalledWith(
+        "error.type",
+        "timeout",
+      );
+      expect(meter.histogram.record).toHaveBeenCalledTimes(1);
+      const [, attributes] = meter.histogram.record.mock.calls[0];
+      expect(attributes["error.type"]).toBe("FST_ERR_VALIDATION");
+      client.destroy();
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1376,6 +1459,51 @@ describe("fail-open hooks", () => {
     expect(moduleLogger.warn).toHaveBeenCalledTimes(1);
     expect(moduleLogger.warn.mock.calls[0][0]).toContain("attribute exploded");
     expect(moduleLogger.warn.mock.calls[0][0]).toContain("onRequest");
+  });
+
+  test("ends the deferred slow-list span when request attribute setup throws", async () => {
+    const span = createMockSpan();
+    span.setAttribute.mockImplementation(() => {
+      throw new Error("attribute exploded");
+    });
+    const startSpan = jest.fn().mockReturnValue(span);
+    const { app, mockLogger } = buildApp(
+      { slowList: ["GET-/api/test"], slowThresholdMs: 0 },
+      undefined,
+      { tracer: { startSpan } },
+    );
+
+    const res = await app.inject({ method: "GET", url: "/api/test" });
+    expect(res.statusCode).toBe(200);
+    expect(startSpan).toHaveBeenCalledTimes(1);
+    expect(span.end).toHaveBeenCalledTimes(1);
+    const moduleLogger = mockLogger.createModuleLogger.mock.results[0].value;
+    expect(moduleLogger.warn).toHaveBeenCalledTimes(1);
+    expect(moduleLogger.warn.mock.calls[0][0]).toContain("attribute exploded");
+    expect(moduleLogger.warn.mock.calls[0][0]).toContain("onResponse");
+  });
+
+  test("keeps the request when span.end also throws in the deferred cleanup", async () => {
+    const span = createMockSpan();
+    span.setAttribute.mockImplementation(() => {
+      throw new Error("attribute exploded");
+    });
+    span.end.mockImplementation(() => {
+      throw new Error("end exploded");
+    });
+    const { app, mockLogger } = buildApp(
+      { slowList: ["GET-/api/test"], slowThresholdMs: 0 },
+      undefined,
+      { tracer: { startSpan: jest.fn().mockReturnValue(span) } },
+    );
+
+    const res = await app.inject({ method: "GET", url: "/api/test" });
+    expect(res.statusCode).toBe(200);
+    expect(span.end).toHaveBeenCalledTimes(1);
+    const moduleLogger = mockLogger.createModuleLogger.mock.results[0].value;
+    expect(moduleLogger.warn).toHaveBeenCalledTimes(1);
+    expect(moduleLogger.warn.mock.calls[0][0]).toContain("attribute exploded");
+    expect(moduleLogger.warn.mock.calls[0][0]).toContain("onResponse");
   });
 
   test("keeps the response when span.end throws on response", async () => {
@@ -2085,6 +2213,71 @@ describe("histogram options", () => {
       "Duration of HTTP server requests.",
     );
     await app.close();
+  });
+
+  test("warns and falls back to the default boundaries for malformed boundaries", async () => {
+    const invalidValues: unknown[] = [
+      5,
+      "5",
+      {},
+      [],
+      [0.1, "1"],
+      [NaN],
+      [Infinity],
+      [1, 0.1],
+      [0.1, 0.1],
+    ];
+    for (const explicitBucketBoundaries of invalidValues) {
+      jest.clearAllMocks();
+      const meter = createMockMeter();
+      const { app, mockLogger } = buildApp({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        standardMeter: meter as any,
+        histogramOptions: {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          explicitBucketBoundaries: explicitBucketBoundaries as any,
+        },
+      });
+
+      expect(meter.createHistogram).toHaveBeenCalledWith(
+        "http.server.request.duration",
+        expect.objectContaining({
+          advice: { explicitBucketBoundaries: SEMCONV_BOUNDARIES },
+        }),
+      );
+      const warnings = warningsOf(mockLogger);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("explicitBucketBoundaries");
+      expect(warnings[0]).toContain("default boundaries");
+      await app.close();
+    }
+  });
+
+  test("warns and falls back to the defaults for a non-object histogramOptions", async () => {
+    for (const histogramOptions of [5, null, [], "custom"]) {
+      jest.clearAllMocks();
+      const meter = createMockMeter();
+      const { app, mockLogger } = buildApp({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        standardMeter: meter as any,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        histogramOptions: histogramOptions as any,
+      });
+
+      expect(meter.createHistogram).toHaveBeenCalledWith(
+        "http.server.request.duration",
+        {
+          unit: "s",
+          description: "Duration of HTTP server requests.",
+          advice: { explicitBucketBoundaries: SEMCONV_BOUNDARIES },
+          unprefixed: false,
+        },
+      );
+      const warnings = warningsOf(mockLogger);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("histogramOptions");
+      await app.close();
+    }
   });
 
   test("forwards a custom unit and description", async () => {
