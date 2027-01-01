@@ -1,4 +1,5 @@
 import {
+  sanitizeSpanName,
   StandardLogger,
   StandardMeter,
   StandardTracer,
@@ -32,9 +33,6 @@ import {
 import { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 const propagator = new W3CTraceContextPropagator();
-// Same sanitization as @devopsplaybook.io/otel-utils, applied here so that
-// `ignoreList` entries are matched against the exported legacy span name.
-const SPAN_NAME_SANITIZE_RE = /[^a-zA-Z0-9-_/]/g;
 // Semconv span names keep the server-provided route template verbatim; only
 // ASCII control characters are stripped because they can break trace backends.
 // oxlint-disable-next-line no-control-regex -- Control characters break backends and must be stripped.
@@ -241,13 +239,15 @@ export interface StandardTracerFastifyRegisterHooksOptions {
    * - `"legacy"`: `METHOD-<route>` (`GET-/api/files/_id` for
    *   `/api/files/:id`), with the sanitized request path or the method as
    *   fallback for unmatched routes (see `unmatchedRouteSpanName`).
-   * - `"semconv"`: `{method} {route}` with the route template kept verbatim
-   *   (`GET /api/files/:id`; `:id` and spaces are preserved, only ASCII
-   *   control characters are stripped). Unknown methods use `HTTP` as
-   *   `{method}` (the attribute stays `_OTHER` with
-   *   `http.request.method_original`). Unmatched requests are named after the
-   *   method only (`GET`, or `HTTP` for unknown methods) and never after the
-   *   URI path.
+   * - `"semconv"`: `{method} {route}` with the route template exported
+   *   verbatim (`GET /api/files/:id`; `:id` and spaces are preserved
+   *   end-to-end because the span is created with `StandardTracer.startSpan`'s
+   *   `sanitizeSpanName: false` option, which requires
+   *   `@devopsplaybook.io/otel-utils` >= 1.28.0; only ASCII control characters
+   *   are stripped). Unknown methods use `HTTP` as `{method}` (the attribute
+   *   stays `_OTHER` with `http.request.method_original`). Unmatched requests
+   *   are named after the method only (`GET`, or `HTTP` for unknown methods)
+   *   and never after the URI path.
    *
    * Ignore lists match the exported span name, so their content differs
    * between formats (`GET-/api/files/_id` versus `GET /api/files/:id`); they
@@ -547,6 +547,9 @@ export function StandardTracerFastifyRegisterHooks(
       standardTracer.startSpan(spanName, undefined, {
         kind: SpanKind.SERVER,
         ...(startTime ? { startTime } : {}),
+        // Semconv names are kept verbatim; legacy names are already sanitized
+        // by buildSpanName and keep the peer's default sanitization.
+        ...(spanNameFormat === "semconv" ? { sanitizeSpanName: false } : {}),
       }),
     );
 
@@ -1043,10 +1046,6 @@ function buildSpanName(
   return unmatchedRouteSpanName === "method"
     ? sanitizeSpanName(method)
     : sanitizeSpanName(`${method}-${path}`);
-}
-
-function sanitizeSpanName(name: string): string {
-  return name.replace(SPAN_NAME_SANITIZE_RE, "_");
 }
 
 function sanitizeSemconvSpanName(name: string): string {

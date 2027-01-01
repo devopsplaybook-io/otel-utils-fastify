@@ -961,7 +961,7 @@ describe("semconv span naming", () => {
     expect(mockTracer.startSpan).toHaveBeenCalledWith(
       "GET /api/files/:id",
       undefined,
-      { kind: SpanKind.SERVER },
+      { kind: SpanKind.SERVER, sanitizeSpanName: false },
     );
     expect(mockSpan.setAttribute).toHaveBeenCalledWith(
       "http.route",
@@ -1003,7 +1003,7 @@ describe("semconv span naming", () => {
     expect(mockTracer.startSpan).toHaveBeenCalledWith(
       "HTTP /api/files/:id",
       undefined,
-      { kind: SpanKind.SERVER },
+      { kind: SpanKind.SERVER, sanitizeSpanName: false },
     );
     expect(mockSpan.setAttribute).toHaveBeenCalledWith(
       "http.request.method",
@@ -1023,6 +1023,7 @@ describe("semconv span naming", () => {
     expect(res.statusCode).toBe(404);
     expect(mockTracer.startSpan).toHaveBeenCalledWith("GET", undefined, {
       kind: SpanKind.SERVER,
+      sanitizeSpanName: false,
     });
     expect(mockSpan.setAttribute).toHaveBeenCalledWith(
       "url.path",
@@ -1042,6 +1043,7 @@ describe("semconv span naming", () => {
     await app.inject({ method: "GET", url: "/api/unknown/42" });
     expect(mockTracer.startSpan).toHaveBeenCalledWith("GET", undefined, {
       kind: SpanKind.SERVER,
+      sanitizeSpanName: false,
     });
   });
 
@@ -1050,6 +1052,7 @@ describe("semconv span naming", () => {
     await injectUnknownMethod(app, "/api/unknown");
     expect(mockTracer.startSpan).toHaveBeenCalledWith("HTTP", undefined, {
       kind: SpanKind.SERVER,
+      sanitizeSpanName: false,
     });
   });
 
@@ -1071,7 +1074,7 @@ describe("semconv span naming", () => {
     expect(mockTracer.startSpan).toHaveBeenCalledWith(
       "GET /api/weirdroute",
       undefined,
-      { kind: SpanKind.SERVER },
+      { kind: SpanKind.SERVER, sanitizeSpanName: false },
     );
   });
 });
@@ -1710,7 +1713,7 @@ describe("option validation", () => {
     expect(mockTracer.startSpan).toHaveBeenCalledWith(
       "GET /api/files/:id",
       undefined,
-      { kind: SpanKind.SERVER },
+      { kind: SpanKind.SERVER, sanitizeSpanName: false },
     );
   });
 
@@ -2390,7 +2393,7 @@ describe("slowList option", () => {
     expect(mockTracer.startSpan).toHaveBeenCalledWith(
       "GET /api/error-test",
       undefined,
-      { kind: SpanKind.SERVER },
+      { kind: SpanKind.SERVER, sanitizeSpanName: false },
     );
   });
 
