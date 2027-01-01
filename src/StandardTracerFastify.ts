@@ -128,7 +128,9 @@ export interface StandardTracerFastifyHistogramOptions {
   description?: string;
   /**
    * Explicit bucket boundaries in seconds. Defaults to the semconv
-   * recommended boundaries (0.005 s … 10 s).
+   * recommended boundaries (0.005 s … 10 s). Validated at registration: must
+   * be a non-empty array of finite numbers in strictly ascending order;
+   * anything else warns and falls back to the semconv default boundaries.
    */
   explicitBucketBoundaries?: number[];
 }
@@ -334,7 +336,8 @@ export interface StandardTracerFastifyRegisterHooksOptions {
  *   other thrown error at error level with its stack.
  * - Tracing is fail-open: a fault in any hook is caught, logged once at warn
  *   level and the request continues untraced. A span created before an
- *   `onRequest` setup failure is ended (best effort) so it is not leaked.
+ *   `onRequest` setup failure or a slow-list materialization failure is ended
+ *   (best effort) so it is not leaked.
  * - Skips OPTIONS requests and requests outside the configured `rootApiPath`.
  *   The `rootApiPath` boundary is matched against the raw path and, when that
  *   does not match, against its percent-decoded form; malformed encoding falls
@@ -454,23 +457,27 @@ export function StandardTracerFastifyRegisterHooks(
   );
   const ignoreListSet = new Set(ignoreList);
   const slowListSet = new Set(slowList);
+  const histogramOptions = normalizeHistogramOptions(
+    options?.histogramOptions,
+    warn,
+  );
+  const explicitBucketBoundaries = resolveExplicitBucketBoundaries(
+    histogramOptions.explicitBucketBoundaries,
+    warn,
+  );
   const {
-    histogramOptions,
     standardMeter,
     unprefixedMetricName,
   }: StandardTracerFastifyRegisterHooksOptions = options ?? {};
   const requestDurationHistogram = standardMeter?.createHistogram(
     METRIC_HTTP_SERVER_REQUEST_DURATION,
     {
-      unit: histogramOptions?.unit ?? HTTP_SERVER_REQUEST_DURATION_UNIT,
+      unit: histogramOptions.unit ?? HTTP_SERVER_REQUEST_DURATION_UNIT,
       description:
-        histogramOptions?.description ??
+        histogramOptions.description ??
         HTTP_SERVER_REQUEST_DURATION_DESCRIPTION,
       advice: {
-        explicitBucketBoundaries: [
-          ...(histogramOptions?.explicitBucketBoundaries ??
-            DEFAULT_HTTP_SERVER_REQUEST_DURATION_BUCKET_BOUNDARIES),
-        ],
+        explicitBucketBoundaries,
       },
       unprefixed: unprefixedMetricName === true,
     },
@@ -593,7 +600,16 @@ export function StandardTracerFastifyRegisterHooks(
       callerContext,
       state.startTimeDate,
     );
-    applyRequestAttributes(span, req, state);
+    try {
+      applyRequestAttributes(span, req, state);
+    } catch (error) {
+      try {
+        span.end();
+      } catch {
+        // Instrumentation must never mask the original failure.
+      }
+      throw error;
+    }
     state.span = span;
     state.context = trace.setSpan(callerContext, span);
     state.deferred = false;
@@ -694,7 +710,12 @@ export function StandardTracerFastifyRegisterHooks(
       if (span) {
         if (end.errorType) {
           span.setStatus({ code: SpanStatusCode.ERROR });
-          span.setAttribute(ATTR_ERROR_TYPE, end.errorType);
+          // A specific error.type recorded by onError is never replaced by a
+          // later abort/timeout; abort/timeout without a prior error keep
+          // their client_abort/timeout value.
+          if (!errorRecorded) {
+            span.setAttribute(ATTR_ERROR_TYPE, end.errorType);
+          }
         } else if (end.statusCode !== undefined) {
           // Status policy per the current OTel HTTP semantic conventions for
           // server spans: leave the status unset for 1xx-4xx, ERROR for 5xx.
@@ -720,7 +741,7 @@ export function StandardTracerFastifyRegisterHooks(
           attributes[ATTR_HTTP_ROUTE] = routeTemplate;
         }
         if (end.errorType) {
-          attributes[ATTR_ERROR_TYPE] = end.errorType;
+          attributes[ATTR_ERROR_TYPE] = recordedErrorType ?? end.errorType;
         } else if (end.statusCode !== undefined) {
           attributes[ATTR_HTTP_RESPONSE_STATUS_CODE] = end.statusCode;
           if (recordedErrorType !== undefined) {
@@ -977,6 +998,55 @@ function resolveSlowThresholdMs(
     return DEFAULT_SLOW_LIST_THRESHOLD_MS;
   }
   return value;
+}
+
+function normalizeHistogramOptions(
+  value: unknown,
+  warn: (message: string) => void,
+): StandardTracerFastifyHistogramOptions {
+  if (value === undefined) {
+    return {};
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    warn(
+      `Invalid histogramOptions "${String(value)}": expected an object; using the defaults.`,
+    );
+    return {};
+  }
+  return value as StandardTracerFastifyHistogramOptions;
+}
+
+function isValidExplicitBucketBoundaries(value: unknown): value is number[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    return false;
+  }
+  let previous = -Infinity;
+  for (const entry of value) {
+    if (
+      typeof entry !== "number" ||
+      !Number.isFinite(entry) ||
+      entry <= previous
+    ) {
+      return false;
+    }
+    previous = entry;
+  }
+  return true;
+}
+
+function resolveExplicitBucketBoundaries(
+  value: unknown,
+  warn: (message: string) => void,
+): number[] {
+  if (isValidExplicitBucketBoundaries(value)) {
+    return [...value];
+  }
+  if (value !== undefined) {
+    warn(
+      `Invalid histogramOptions.explicitBucketBoundaries "${String(value)}": expected a non-empty array of finite numbers in strictly ascending order; falling back to the default boundaries.`,
+    );
+  }
+  return [...DEFAULT_HTTP_SERVER_REQUEST_DURATION_BUCKET_BOUNDARIES];
 }
 
 function normalizeIgnoreList(
