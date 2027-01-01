@@ -2936,3 +2936,355 @@ describe("slowList option", () => {
     expect(captured.context).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Multiple rootApiPath prefixes
+// ---------------------------------------------------------------------------
+
+describe("multiple rootApiPath prefixes", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  test("traces paths under any configured prefix with segment boundaries", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      rootApiPath: ["/api", "/v2"],
+    });
+    app.get("/v2", async () => ({ ok: true }));
+    app.get("/v2/data", async () => ({ ok: true }));
+
+    await app.inject({ method: "GET", url: "/api/test" });
+    await app.inject({ method: "GET", url: "/v2" });
+    await app.inject({ method: "GET", url: "/v2/data" });
+    await app.inject({ method: "GET", url: "/v2x" });
+    await app.inject({ method: "GET", url: "/apiary/x" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(3);
+    expect(warningsOf(mockLogger)).toEqual([]);
+  });
+
+  test("normalizes array entries, deduplicates them and warns once per normalized entry", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      rootApiPath: [" api/ ", "/api", "v3"],
+    });
+    app.get("/v3/data", async () => ({ ok: true }));
+
+    await app.inject({ method: "GET", url: "/api/test" });
+    await app.inject({ method: "GET", url: "/v3/data" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(2);
+    const warnings = warningsOf(mockLogger);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain('normalized to "/api"');
+    expect(warnings[1]).toContain('normalized to "/v3"');
+  });
+
+  test("warns and ignores non-string entries while keeping valid prefixes", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      rootApiPath: ["/v2", 42 as any],
+    });
+    app.get("/v2/data", async () => ({ ok: true }));
+
+    await app.inject({ method: "GET", url: "/v2/data" });
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    const warnings = warningsOf(mockLogger);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Invalid rootApiPath entry");
+  });
+
+  test("warns and falls back to /api for an empty array", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({ rootApiPath: [] });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+    await app.inject({ method: "GET", url: "/v2/data" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    const warnings = warningsOf(mockLogger);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("rootApiPath");
+    expect(warnings[0]).toContain('"/api"');
+  });
+
+  test("warns and falls back to /api when every array entry is invalid", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      rootApiPath: [42 as any, null as any],
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    const warnings = warningsOf(mockLogger);
+    expect(warnings.some((w) => w.includes("Invalid rootApiPath entry"))).toBe(
+      true,
+    );
+    expect(warnings.some((w) => w.includes('falling back to "/api"'))).toBe(
+      true,
+    );
+  });
+
+  test("traces every path when / is one of the prefixes", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      rootApiPath: ["/", "/api"],
+    });
+    app.get("/outside", async () => ({ ok: true }));
+
+    await app.inject({ method: "GET", url: "/outside" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    expect(warningsOf(mockLogger)).toEqual([]);
+  });
+
+  test("applies the decoded boundary to every prefix", async () => {
+    const { app, mockTracer } = buildApp({ rootApiPath: ["/api", "/v2"] });
+    app.get("/v2/data", async () => ({ ok: true }));
+
+    const res = await app.inject({ method: "GET", url: "/%762/data" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// serverAddress option
+// ---------------------------------------------------------------------------
+
+describe("serverAddress option", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  function attributesOf(
+    mockSpan: ReturnType<typeof createMockSpan>,
+    name: string,
+  ): unknown[] {
+    return mockSpan.setAttribute.mock.calls
+      .filter((call) => call[0] === name)
+      .map((call) => call[1]);
+  }
+
+  test("overrides server.address and server.port for every traced span", async () => {
+    const { app, mockSpan, mockLogger } = buildApp({
+      serverAddress: { address: " api.internal ", port: 8443 },
+    });
+
+    await app.inject({
+      method: "GET",
+      url: "/api/test",
+      headers: { host: "client.example:3000" },
+    });
+
+    expect(attributesOf(mockSpan, "server.address")).toEqual(["api.internal"]);
+    expect(attributesOf(mockSpan, "server.port")).toEqual([8443]);
+    expect(attributesOf(mockSpan, "url.scheme")).toEqual(["http"]);
+    expect(warningsOf(mockLogger)).toEqual([]);
+  });
+
+  test("overrides only the provided field and keeps the request-derived one", async () => {
+    const portOnly = buildApp({ serverAddress: { port: 9999 } });
+    await portOnly.app.inject({
+      method: "GET",
+      url: "/api/test",
+      headers: { host: "client.example:3000" },
+    });
+    expect(attributesOf(portOnly.mockSpan, "server.address")).toEqual([
+      "client.example",
+    ]);
+    expect(attributesOf(portOnly.mockSpan, "server.port")).toEqual([9999]);
+
+    const addressOnly = buildApp({
+      serverAddress: { address: "[2001:db8::1]" },
+    });
+    await addressOnly.app.inject({
+      method: "GET",
+      url: "/api/test",
+      headers: { host: "client.example:3000" },
+    });
+    expect(attributesOf(addressOnly.mockSpan, "server.address")).toEqual([
+      "2001:db8::1",
+    ]);
+    expect(attributesOf(addressOnly.mockSpan, "server.port")).toEqual([3000]);
+  });
+
+  test("accepts port 0 without warning", async () => {
+    const { app, mockSpan, mockLogger } = buildApp({
+      serverAddress: { port: 0 },
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(attributesOf(mockSpan, "server.port")).toEqual([0]);
+    expect(warningsOf(mockLogger)).toEqual([]);
+  });
+
+  test("warns and ignores a non-object serverAddress", async () => {
+    for (const invalid of [42, "api", null, []]) {
+      const { app, mockSpan, mockLogger } = buildApp({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        serverAddress: invalid as any,
+      });
+
+      await app.inject({
+        method: "GET",
+        url: "/api/test",
+        headers: { host: "client.example:3000" },
+      });
+
+      expect(attributesOf(mockSpan, "server.address")).toEqual([
+        "client.example",
+      ]);
+      expect(attributesOf(mockSpan, "server.port")).toEqual([3000]);
+      const warnings = warningsOf(mockLogger);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("Invalid serverAddress");
+      await app.close();
+    }
+  });
+
+  test("warns and ignores an invalid address while keeping a valid port", async () => {
+    for (const address of [42, "", "   "]) {
+      const { app, mockSpan, mockLogger } = buildApp({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        serverAddress: { address: address as any, port: 1234 },
+      });
+
+      await app.inject({
+        method: "GET",
+        url: "/api/test",
+        headers: { host: "client.example:3000" },
+      });
+
+      expect(attributesOf(mockSpan, "server.address")).toEqual([
+        "client.example",
+      ]);
+      expect(attributesOf(mockSpan, "server.port")).toEqual([1234]);
+      const warnings = warningsOf(mockLogger);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("serverAddress.address");
+      await app.close();
+    }
+  });
+
+  test("warns and ignores invalid ports while keeping the request-derived port", async () => {
+    for (const port of ["80", 3.5, NaN, Infinity, -1, 65536]) {
+      const { app, mockSpan, mockLogger } = buildApp({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        serverAddress: { port: port as any },
+      });
+
+      await app.inject({
+        method: "GET",
+        url: "/api/test",
+        headers: { host: "client.example:3000" },
+      });
+
+      expect(attributesOf(mockSpan, "server.address")).toEqual([
+        "client.example",
+      ]);
+      expect(attributesOf(mockSpan, "server.port")).toEqual([3000]);
+      const warnings = warningsOf(mockLogger);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("serverAddress.port");
+      await app.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// excludeRoutes option
+// ---------------------------------------------------------------------------
+
+describe("excludeRoutes option", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  test("excludes an exact route template for the configured method only", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      excludeRoutes: [{ route: "/api/files/:id", method: "get" }],
+    });
+    app.post("/api/files/:id", async () => ({ ok: true }));
+
+    await app.inject({ method: "GET", url: "/api/files/42" });
+    await app.inject({ method: "POST", url: "/api/files/42" });
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(2);
+    expect(mockTracer.startSpan.mock.calls.map((call) => call[0])).toEqual([
+      "POST-/api/files/_id",
+      "GET-/api/test",
+    ]);
+    expect(warningsOf(mockLogger)).toEqual([]);
+  });
+
+  test("excludes every method when the method is omitted or *", async () => {
+    const anyMethod = buildApp({
+      excludeRoutes: [{ route: "/api/test" }],
+    });
+    await anyMethod.app.inject({ method: "GET", url: "/api/test" });
+    expect(anyMethod.mockTracer.startSpan).not.toHaveBeenCalled();
+
+    const wildcardMethod = buildApp({
+      excludeRoutes: [{ route: " /api/test ", method: "*" }],
+    });
+    await wildcardMethod.app.inject({ method: "GET", url: "/api/test" });
+    expect(wildcardMethod.mockTracer.startSpan).not.toHaveBeenCalled();
+  });
+
+  test("never excludes routes that are not listed or are unmatched", async () => {
+    const { app, mockTracer } = buildApp({
+      excludeRoutes: [{ route: "/api/other", method: "GET" }],
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+    await app.inject({ method: "GET", url: "/api/unknown" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(2);
+  });
+
+  test("warns and ignores a non-array excludeRoutes option", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      excludeRoutes: "/api/test" as any,
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(mockTracer.startSpan).toHaveBeenCalledTimes(1);
+    const warnings = warningsOf(mockLogger);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Invalid excludeRoutes");
+  });
+
+  test("warns and ignores invalid entries while applying valid duplicates", async () => {
+    const { app, mockTracer, mockLogger } = buildApp({
+      excludeRoutes: [
+        42,
+        null,
+        [],
+        { route: 123 },
+        { route: "" },
+        { route: "api/test" },
+        { route: "/api/test", method: 123 },
+        { route: "/api/test", method: "" },
+        { route: "/api/test", method: "bad method" },
+        { route: "/api/test", method: "GET" },
+        { route: "/api/test", method: "get" },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ] as any,
+    });
+
+    await app.inject({ method: "GET", url: "/api/test" });
+
+    expect(mockTracer.startSpan).not.toHaveBeenCalled();
+    const warnings = warningsOf(mockLogger);
+    expect(warnings).toHaveLength(9);
+    expect(
+      warnings.every((warning) => warning.includes("Invalid excludeRoutes")),
+    ).toBe(true);
+  });
+});

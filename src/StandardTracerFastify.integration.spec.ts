@@ -844,6 +844,22 @@ describe("cross-registration telemetry ownership", () => {
     expect(root.observations).toHaveLength(0);
     expect(warnings).toEqual([]);
   });
+
+  test("meter only on the root and the root excludes the route: the excluding registration does not record", async () => {
+    const root = createRecordingMeter();
+    const { app, warnings } = buildCrossRegisteredApp({
+      root: {
+        standardMeter: root.meter,
+        excludeRoutes: [{ route: "/api/child", method: "GET" }],
+      },
+    });
+
+    await app.inject({ method: "GET", url: "/api/child" });
+
+    expect(exporter.getFinishedSpans()).toHaveLength(1);
+    expect(root.observations).toHaveLength(0);
+    expect(warnings).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1250,6 +1266,161 @@ describe("slow-list deferred tracing", () => {
       expect(spans[0].attributes["http.route"]).toBe("/api/files/:id");
     } finally {
       await app.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in options in the real SDK
+// ---------------------------------------------------------------------------
+
+describe("opt-in options in the real SDK", () => {
+  test("records a fixed serverAddress override while keeping request-derived url.scheme", async () => {
+    const app = Fastify({ trustProxy: true });
+    registerHooks(app, {
+      serverAddress: { address: "[2001:db8::1]", port: 8443 },
+    });
+    app.get("/api/test", async () => ({ ok: true }));
+
+    try {
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/test",
+        headers: {
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "client.example:1234",
+        },
+      });
+      expect(res.statusCode).toBe(200);
+
+      const span = exporter
+        .getFinishedSpans()
+        .find((s) => s.name === "GET-/api/test");
+      expect(span).toBeDefined();
+      expect(span!.attributes["server.address"]).toBe("2001:db8::1");
+      expect(span!.attributes["server.port"]).toBe(8443);
+      expect(span!.attributes["url.scheme"]).toBe("https");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("traces requests under every configured rootApiPath prefix", async () => {
+    const app = Fastify();
+    registerHooks(app, { rootApiPath: ["/api", "/v2"] });
+    app.get("/api/test", async () => ({ ok: true }));
+    app.get("/v2/data", async () => ({ ok: true }));
+
+    try {
+      await app.inject({ method: "GET", url: "/api/test" });
+      await app.inject({ method: "GET", url: "/v2/data" });
+      await app.inject({ method: "GET", url: "/v2x/data" });
+
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(2);
+      expect(spans.map((span) => span.name)).toEqual([
+        "GET-/api/test",
+        "GET-/v2/data",
+      ]);
+      expect(spans[1].attributes["http.route"]).toBe("/v2/data");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("route exclusions produce no span, deferred state or metric while other methods trace", async () => {
+    const { meter, observations } = createRecordingMeter();
+    const app = Fastify();
+    registerHooks(app, {
+      standardMeter: meter,
+      excludeRoutes: [{ route: "/api/files/:id", method: "GET" }],
+      slowList: ["GET-/api/files/_id"],
+    });
+    app.get("/api/files/:id", async () => ({ ok: true }));
+    app.post("/api/files/:id", async () => ({ ok: true }));
+
+    try {
+      const excluded = await app.inject({
+        method: "GET",
+        url: "/api/files/42",
+      });
+      expect(excluded.statusCode).toBe(200);
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+      expect(observations).toHaveLength(0);
+
+      const traced = await app.inject({
+        method: "POST",
+        url: "/api/files/42",
+      });
+      expect(traced.statusCode).toBe(200);
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(1);
+      expect(spans[0].name).toBe("POST-/api/files/_id");
+      expect(observations).toHaveLength(1);
+      expect(observations[0].attributes["http.request.method"]).toBe("POST");
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("repeated matched-route requests emit the same cached span name", async () => {
+    const app = Fastify();
+    registerHooks(app, { spanNameFormat: "semconv" });
+    app.get("/api/files/:id", async () => ({ ok: true }));
+
+    try {
+      await app.inject({ method: "GET", url: "/api/files/1" });
+      await app.inject({ method: "GET", url: "/api/files/2?verbose=true" });
+
+      const spans = exporter.getFinishedSpans();
+      expect(spans).toHaveLength(2);
+      expect(spans.map((span) => span.name)).toEqual([
+        "GET /api/files/:id",
+        "GET /api/files/:id",
+      ]);
+      expect(spans.map((span) => span.attributes["url.path"])).toEqual([
+        "/api/files/1",
+        "/api/files/2",
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("exports only the existing http.server.request.duration metric", async () => {
+    const harness = createSdkMeterHarness();
+    const app = Fastify();
+    registerHooks(app, {
+      standardMeter: harness.meter,
+      rootApiPath: ["/api", "/v2"],
+      serverAddress: { address: "api.internal", port: 8080 },
+      excludeRoutes: [{ route: "/api/excluded" }],
+      slowList: ["GET-/v2/data"],
+    });
+    app.get("/api/test", async () => ({ ok: true }));
+    app.get("/api/excluded", async () => ({ ok: true }));
+    app.get("/v2/data", async () => ({ ok: true }));
+
+    try {
+      await app.inject({ method: "GET", url: "/api/test" });
+      await app.inject({ method: "GET", url: "/api/excluded" });
+      await app.inject({ method: "GET", url: "/v2/data" });
+
+      const metrics = await harness.collect();
+      expect(metrics).toHaveLength(1);
+      expect(metrics[0].descriptor.name).toBe(
+        `${TEST_SERVICE_NAME}.http.server.request.duration`,
+      );
+      if (metrics[0].dataPointType !== DataPointType.HISTOGRAM) {
+        throw new Error("expected a histogram metric");
+      }
+      expect(metrics[0].dataPoints).toHaveLength(2);
+      expect(
+        metrics[0].dataPoints.map((point) => point.attributes["http.route"]),
+      ).toEqual(expect.arrayContaining(["/api/test", "/v2/data"]));
+    } finally {
+      await app.close();
+      await harness.shutdown();
     }
   });
 });

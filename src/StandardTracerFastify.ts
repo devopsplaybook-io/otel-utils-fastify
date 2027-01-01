@@ -30,7 +30,12 @@ import {
   HTTP_REQUEST_METHOD_VALUE_OTHER,
   METRIC_HTTP_SERVER_REQUEST_DURATION,
 } from "@opentelemetry/semantic-conventions";
-import { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import {
+  FastifyInstance,
+  FastifyReply,
+  FastifyRequest,
+  HookHandlerDoneFunction,
+} from "fastify";
 
 const propagator = new W3CTraceContextPropagator();
 // Semconv span names keep the server-provided route template verbatim; only
@@ -42,6 +47,8 @@ const IPV6_BRACKET_RE = /^\[(.+)\]$/;
 const SEMCONV_UNKNOWN_METHOD_SPAN_NAME = "HTTP";
 const DEFAULT_ROOT_API_PATH = "/api";
 const DEFAULT_SLOW_LIST_THRESHOLD_MS = 100;
+const SPAN_NAME_CACHE_MAX_ENTRIES = 1024;
+const EXCLUDE_ALL_METHODS = "*";
 const INTERNAL_URL_BASE = "http://internal";
 
 const HTTP_SERVER_REQUEST_DURATION_UNIT = "s";
@@ -140,14 +147,17 @@ export interface StandardTracerFastifyHistogramOptions {
  */
 export interface StandardTracerFastifyRegisterHooksOptions {
   /**
-   * Root path prefix for API routes.
-   * Only requests under this path (the path itself or paths starting with
-   * `"<rootApiPath>/"`) will be traced. Default `"/api"`.
+   * Root path prefix(es) for API routes, as a string or an array of strings.
+   * Only requests under one of these paths (a path itself or paths starting
+   * with `"<rootApiPath>/"`) will be traced. Default `"/api"`.
    *
-   * Normalized at registration: surrounding whitespace is trimmed, a missing
-   * leading `"/"` is prepended and trailing slashes are removed, with a
-   * warning. `""` (or a whitespace-only value) means `"/"`, which traces every
-   * path.
+   * Each entry is normalized at registration: surrounding whitespace is
+   * trimmed, a missing leading `"/"` is prepended and trailing slashes are
+   * removed, with a warning. `""` (or a whitespace-only value) means `"/"`,
+   * which traces every path. Duplicate normalized entries are deduplicated.
+   * An empty array, or an array whose entries are all invalid, warns and falls
+   * back to `["/api"]`; non-string entries warn and are ignored. A non-string,
+   * non-array value warns and falls back to `"/api"`. The option never throws.
    *
    * The boundary is compared against the raw path first and, when that does
    * not match, against its percent-decoded form (the router matches encoded
@@ -155,7 +165,7 @@ export interface StandardTracerFastifyRegisterHooksOptions {
    * the raw path (fail-open). The `url.path` attribute keeps the raw request
    * path.
    */
-  rootApiPath?: string;
+  rootApiPath?: string | string[];
   /**
    * Span names to skip by exact match (e.g. `"GET-/api/health"` in the
    * default `"legacy"` format, `"GET /api/health"` with
@@ -305,6 +315,68 @@ export interface StandardTracerFastifyRegisterHooksOptions {
    * prefixed name is kept for compatibility).
    */
   unprefixedMetricName?: boolean;
+  /**
+   * Fixed `server.address` / `server.port` values for the HTTP span instead of
+   * deriving them from the client-controlled `Host` header (or
+   * `X-Forwarded-Host` under `trustProxy`). Both fields are optional: a
+   * provided field overrides that span attribute, a missing field keeps the
+   * request-derived value. `url.scheme` remains request-derived.
+   *
+   * `address` is trimmed, must be non-empty, and has a single pair of
+   * surrounding IPv6 brackets stripped (`[::1]` → `::1`). `port` must be a
+   * finite integer between `0` and `65535`. Invalid values, or a non-object
+   * option, warn at registration and ignore the invalid override; they never
+   * throw. When omitted (default), both attributes come from the request as
+   * before.
+   */
+  serverAddress?: StandardTracerFastifyServerAddressOptions;
+  /**
+   * Route templates excluded from tracing at registration, independent of the
+   * span-name-based ignore and slow lists. Each entry matches a route template
+   * exactly (`req.routeOptions.url`, e.g. `"/api/files/:id"`; unmatched routes
+   * are never excluded) and optionally an HTTP method.
+   *
+   * - `route`: required, trimmed, non-empty and starting with `"/"`.
+   * - `method`: optional; when omitted or `"*"`, every method on the route is
+   *   excluded. Otherwise it is trimmed, uppercased, must be a valid HTTP
+   *   method token, and is compared case-insensitively with the request
+   *   method.
+   *
+   * Excluded requests produce no span, no request context, no deferred state
+   * and no metric observation, and a registration that excludes a route never
+   * adopts another registration's metric. Invalid entries warn and are
+   * ignored; a non-array option warns and is ignored. The list is bounded and
+   * never throws. Empty by default (no route is excluded).
+   */
+  excludeRoutes?: StandardTracerFastifyExcludeRoute[];
+}
+
+/**
+ * Fixed server address/port override for HTTP spans. Each provided field
+ * overrides only that span attribute.
+ */
+export interface StandardTracerFastifyServerAddressOptions {
+  /**
+   * Fixed `server.address` value. Trimmed; must be non-empty; a single pair of
+   * surrounding IPv6 brackets is stripped. Invalid values warn and fall back
+   * to the request-derived hostname.
+   */
+  address?: string;
+  /**
+   * Fixed `server.port` value. Must be a finite integer between `0` and
+   * `65535`. Invalid values warn and fall back to the request-derived port.
+   */
+  port?: number;
+}
+
+/**
+ * One route-template exclusion entry for `excludeRoutes`.
+ */
+export interface StandardTracerFastifyExcludeRoute {
+  /** Exact route template to exclude (e.g. `"/api/files/:id"`). */
+  route: string;
+  /** Optional HTTP method to exclude; omitted or `"*"` excludes every method. */
+  method?: string;
 }
 
 /**
@@ -323,8 +395,9 @@ export interface StandardTracerFastifyRegisterHooksOptions {
  *   The span carries `http.request.method`, `http.request.method_original`
  *   (unknown methods only), `url.path`, `url.scheme`, `server.address`,
  *   `server.port`, `network.protocol.version` and `http.route` (route
- *   template) attributes. Unknown HTTP methods are normalized to `_OTHER` in
- *   `http.request.method`.
+ *   template) attributes. `server.address`/`server.port` can be fixed with
+ *   the opt-in `serverAddress` option (otherwise request-derived). Unknown
+ *   HTTP methods are normalized to `_OTHER` in `http.request.method`.
  * - Sets the span status according to the current HTTP semantic conventions for
  *   server spans: unset for 1xx-4xx responses, ERROR for 5xx responses and
  *   exceptions. A span that already recorded an error is never downgraded.
@@ -338,10 +411,12 @@ export interface StandardTracerFastifyRegisterHooksOptions {
  *   level and the request continues untraced. A span created before an
  *   `onRequest` setup failure or a slow-list materialization failure is ended
  *   (best effort) so it is not leaked.
- * - Skips OPTIONS requests and requests outside the configured `rootApiPath`.
- *   The `rootApiPath` boundary is matched against the raw path and, when that
- *   does not match, against its percent-decoded form; malformed encoding falls
- *   back to the raw path (fail-open).
+ * - Skips OPTIONS requests, requests outside every configured `rootApiPath`
+ *   prefix, and requests matched by `excludeRoutes` (exact route template,
+ *   optionally per method; checked before span-name building, ignore lists and
+ *   slow lists). Every `rootApiPath` boundary is matched against the raw path
+ *   and, when that does not match, against its percent-decoded form; malformed
+ *   encoding falls back to the raw path (fail-open).
  * - Additional filtering via `ignoreList` (exact), `ignoreListPrefix`, `ignoreListSuffix`
  *   — checked in that order with short-circuit evaluation. Ignore lists take
  *   precedence over slow lists.
@@ -410,7 +485,14 @@ export function StandardTracerFastifyRegisterHooks(
     options?.knownHttpMethods,
     warn,
   );
-  const rootApiPath = normalizeRootApiPath(options?.rootApiPath, warn);
+  const { boundaries: rootApiPathBoundaries, tracesAllPaths } =
+    normalizeRootApiPaths(options?.rootApiPath, warn);
+  const serverAddress = resolveServerAddressOption(
+    options?.serverAddress,
+    warn,
+  );
+  const excludedRoutes = normalizeExcludeRoutes(options?.excludeRoutes, warn);
+  const hasExcludedRoutes = excludedRoutes.size > 0;
   const unmatchedRouteSpanName = resolveUnmatchedRouteSpanName(
     options?.unmatchedRouteSpanName,
     warn,
@@ -520,15 +602,75 @@ export function StandardTracerFastifyRegisterHooks(
   // it does not match is the percent-decoded form compared, because the router
   // matches encoded targets by their decoded path (`/%61pi/x` routes like
   // `/api/x`). This can only add traces, never drop a raw match.
-  const isPathTraced = (path: string): boolean => {
-    if (rootApiPath === "/") {
-      return true;
+  const matchesRootApiPath = (candidate: string): boolean => {
+    for (const boundary of rootApiPathBoundaries) {
+      if (
+        candidate === boundary.path ||
+        candidate.startsWith(boundary.pathWithSlash)
+      ) {
+        return true;
+      }
     }
-    if (path === rootApiPath || path.startsWith(`${rootApiPath}/`)) {
+    return false;
+  };
+
+  const isPathTraced = (path: string): boolean => {
+    if (tracesAllPaths || matchesRootApiPath(path)) {
       return true;
     }
     const decoded = decodePathForBoundary(path);
-    return decoded === rootApiPath || decoded.startsWith(`${rootApiPath}/`);
+    return decoded !== path && matchesRootApiPath(decoded);
+  };
+
+  const isRouteExcluded = (
+    routeTemplate: string | undefined,
+    rawMethod: string,
+  ): boolean => {
+    if (!hasExcludedRoutes || !routeTemplate) {
+      return false;
+    }
+    const methods = excludedRoutes.get(routeTemplate);
+    if (!methods) {
+      return false;
+    }
+    return (
+      methods.has(EXCLUDE_ALL_METHODS) || methods.has(rawMethod.toUpperCase())
+    );
+  };
+
+  const spanNameCache = new Map<string, string>();
+  const getSpanName = (
+    method: string,
+    routeTemplate: string | undefined,
+    path: string,
+  ): string => {
+    if (!routeTemplate) {
+      return buildSpanName(
+        spanNameFormat,
+        method,
+        routeTemplate,
+        path,
+        unmatchedRouteSpanName,
+      );
+    }
+    const key = `${method}\u0000${routeTemplate}`;
+    const cached = spanNameCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const spanName = buildSpanName(
+      spanNameFormat,
+      method,
+      routeTemplate,
+      path,
+      unmatchedRouteSpanName,
+    );
+    if (spanNameCache.size >= SPAN_NAME_CACHE_MAX_ENTRIES) {
+      const oldest = spanNameCache.keys().next().value as string;
+      spanNameCache.delete(oldest);
+    }
+    spanNameCache.set(key, spanName);
+    return spanName;
   };
 
   const isSpanNameIgnored = (spanName: string): boolean =>
@@ -571,13 +713,17 @@ export function StandardTracerFastifyRegisterHooks(
     }
     span.setAttribute(ATTR_URL_PATH, info.path);
     span.setAttribute(ATTR_URL_SCHEME, req.protocol);
-    if (req.hostname) {
+    if (serverAddress.address !== undefined) {
+      span.setAttribute(ATTR_SERVER_ADDRESS, serverAddress.address);
+    } else if (req.hostname) {
       span.setAttribute(
         ATTR_SERVER_ADDRESS,
         normalizeServerAddress(req.hostname),
       );
     }
-    if (req.port !== null) {
+    if (serverAddress.port !== undefined) {
+      span.setAttribute(ATTR_SERVER_PORT, serverAddress.port);
+    } else if (req.port !== null) {
       span.setAttribute(ATTR_SERVER_PORT, req.port);
     }
     span.setAttribute(ATTR_NETWORK_PROTOCOL_VERSION, req.raw.httpVersion);
@@ -632,14 +778,11 @@ export function StandardTracerFastifyRegisterHooks(
       return undefined;
     }
     const routeTemplate = req.routeOptions.url;
+    if (isRouteExcluded(routeTemplate, req.method)) {
+      return undefined;
+    }
     const method = normalizeHttpMethod(req.method, knownHttpMethods);
-    const spanName = buildSpanName(
-      spanNameFormat,
-      method,
-      routeTemplate,
-      path,
-      unmatchedRouteSpanName,
-    );
+    const spanName = getSpanName(method, routeTemplate, path);
     if (isSpanNameIgnored(spanName)) {
       return undefined;
     }
@@ -658,16 +801,11 @@ export function StandardTracerFastifyRegisterHooks(
   // Derived from the captured state: no second path split or method
   // normalization. A state only exists for traced requests, so every
   // registration already skipped OPTIONS for it.
-  const wouldTraceState = (state: RequestState): boolean =>
+  const wouldTraceState = (req: FastifyRequest, state: RequestState): boolean =>
     isPathTraced(state.path) &&
+    !isRouteExcluded(state.routeTemplate, req.method) &&
     !isSpanNameIgnored(
-      buildSpanName(
-        spanNameFormat,
-        state.method,
-        state.routeTemplate,
-        state.path,
-        unmatchedRouteSpanName,
-      ),
+      getSpanName(state.method, state.routeTemplate, state.path),
     );
 
   const endSpan = (
@@ -762,136 +900,175 @@ export function StandardTracerFastifyRegisterHooks(
     }
   };
 
-  fastify.addHook("onRequest", async (req: FastifyRequest) => {
-    let span: Span | undefined;
-    try {
-      // Defense in depth for a child scope registered before its root: the
-      // decorator cannot detect that ordering (decorators only flow
-      // downwards), so the first hook to run owns the request's span.
-      const existing = requestStates.get(req);
-      if (existing) {
-        // A later registration may supply the meter only when it would itself
-        // trace the request; a filtering registration never records for it.
-        if (
-          !existing.histogram &&
-          requestDurationHistogram &&
-          wouldTraceState(existing)
-        ) {
-          existing.histogram = requestDurationHistogram;
+  fastify.addHook(
+    "onRequest",
+    (
+      req: FastifyRequest,
+      _reply: FastifyReply,
+      done: HookHandlerDoneFunction,
+    ) => {
+      let span: Span | undefined;
+      try {
+        // Defense in depth for a child scope registered before its root: the
+        // decorator cannot detect that ordering (decorators only flow
+        // downwards), so the first hook to run owns the request's span.
+        const existing = requestStates.get(req);
+        if (existing) {
+          // A later registration may supply the meter only when it would itself
+          // trace the request; a filtering registration never records for it.
+          if (
+            !existing.histogram &&
+            requestDurationHistogram &&
+            wouldTraceState(req, existing)
+          ) {
+            existing.histogram = requestDurationHistogram;
+          }
+          return;
         }
-        return;
-      }
-      const traced = getTracedRequest(req);
-      if (!traced) {
-        return;
-      }
-      const callerContext = propagator.extract(
-        ROOT_CONTEXT,
-        req.headers,
-        defaultTextMapGetter,
-      );
-      if (traced.deferred) {
-        // Slow-list request: no span and no context yet. The wall-clock and
-        // monotonic start times are captured now so a materialized span is
-        // backdated to the request start.
+        const traced = getTracedRequest(req);
+        if (!traced) {
+          return;
+        }
+        const callerContext = propagator.extract(
+          ROOT_CONTEXT,
+          req.headers,
+          defaultTextMapGetter,
+        );
+        if (traced.deferred) {
+          // Slow-list request: no span and no context yet. The wall-clock and
+          // monotonic start times are captured now so a materialized span is
+          // backdated to the request start.
+          requestStates.set(req, {
+            deferred: true,
+            startTime: process.hrtime.bigint(),
+            startTimeDate: new Date(),
+            callerContext,
+            spanName: traced.spanName,
+            histogram: requestDurationHistogram,
+            method: traced.method,
+            routeTemplate: traced.routeTemplate,
+            path: traced.path,
+          });
+          return;
+        }
+        span = startServerSpan(traced.spanName, callerContext);
+        applyRequestAttributes(span, req, traced);
         requestStates.set(req, {
-          deferred: true,
+          span,
+          context: trace.setSpan(callerContext, span),
           startTime: process.hrtime.bigint(),
-          startTimeDate: new Date(),
           callerContext,
+          deferred: false,
           spanName: traced.spanName,
           histogram: requestDurationHistogram,
           method: traced.method,
           routeTemplate: traced.routeTemplate,
           path: traced.path,
         });
-        return;
-      }
-      span = startServerSpan(traced.spanName, callerContext);
-      applyRequestAttributes(span, req, traced);
-      requestStates.set(req, {
-        span,
-        context: trace.setSpan(callerContext, span),
-        startTime: process.hrtime.bigint(),
-        callerContext,
-        deferred: false,
-        spanName: traced.spanName,
-        histogram: requestDurationHistogram,
-        method: traced.method,
-        routeTemplate: traced.routeTemplate,
-        path: traced.path,
-      });
-      // Deprecated alias kept for consumers that reimplemented the accessor
-      // (`req.tracerSpanApi` before 1.1.0); use OTelRequestSpan(req) instead.
-      (req as FastifyRequestWithSpanAlias).tracerSpanApi = span;
-    } catch (error) {
-      // End a span created before the failure; the guard keeps the hook
-      // fail-open even when span.end itself throws.
-      try {
-        span?.end();
-      } catch {
-        // Instrumentation must never affect the request.
-      }
-      // Only clear state this registration created, never another one's.
-      if (span) {
-        clearRequestState(req);
-      }
-      logHookFailureOnce("onRequest", error);
-    }
-  });
-
-  fastify.addHook(
-    "onResponse",
-    async (req: FastifyRequest, reply: FastifyReply) => {
-      try {
-        endSpan(req, { statusCode: reply.statusCode });
+        // Deprecated alias kept for consumers that reimplemented the accessor
+        // (`req.tracerSpanApi` before 1.1.0); use OTelRequestSpan(req) instead.
+        (req as FastifyRequestWithSpanAlias).tracerSpanApi = span;
       } catch (error) {
-        logHookFailureOnce("onResponse", error);
+        // End a span created before the failure; the guard keeps the hook
+        // fail-open even when span.end itself throws.
+        try {
+          span?.end();
+        } catch {
+          // Instrumentation must never affect the request.
+        }
+        // Only clear state this registration created, never another one's.
+        if (span) {
+          clearRequestState(req);
+        }
+        logHookFailureOnce("onRequest", error);
+      } finally {
+        done();
       }
     },
   );
 
-  fastify.addHook("onError", async (req: FastifyRequest, _reply, error) => {
-    try {
-      const state = requestStates.get(req);
-      if (!state) {
-        return;
+  fastify.addHook(
+    "onResponse",
+    (
+      req: FastifyRequest,
+      reply: FastifyReply,
+      done: HookHandlerDoneFunction,
+    ) => {
+      try {
+        endSpan(req, { statusCode: reply.statusCode });
+      } catch (error) {
+        logHookFailureOnce("onResponse", error);
+      } finally {
+        done();
       }
-      // A thrown error always materializes a deferred slow-list request so the
-      // exception, status and log line carry the (backdated) request span.
-      const span = state.span ?? materializeDeferredSpan(req, state);
-      const normalizedError =
-        error instanceof Error ? error : new Error(String(error));
-      const errorType = getErrorType(normalizedError);
-      state.errorType = errorType;
-      span.setStatus({ code: SpanStatusCode.ERROR });
-      span.setAttribute(ATTR_ERROR_TYPE, errorType);
-      span.recordException(normalizedError);
-      if (isClientError(normalizedError)) {
-        logger.warn(normalizedError.message, span);
-      } else {
-        logger.error(normalizedError.message, normalizedError, span);
+    },
+  );
+
+  fastify.addHook(
+    "onError",
+    (
+      req: FastifyRequest,
+      _reply: FastifyReply,
+      error: Error,
+      done: HookHandlerDoneFunction,
+    ) => {
+      try {
+        const state = requestStates.get(req);
+        if (!state) {
+          return;
+        }
+        // A thrown error always materializes a deferred slow-list request so the
+        // exception, status and log line carry the (backdated) request span.
+        const span = state.span ?? materializeDeferredSpan(req, state);
+        const normalizedError =
+          error instanceof Error ? error : new Error(String(error));
+        const errorType = getErrorType(normalizedError);
+        state.errorType = errorType;
+        span.setStatus({ code: SpanStatusCode.ERROR });
+        span.setAttribute(ATTR_ERROR_TYPE, errorType);
+        span.recordException(normalizedError);
+        if (isClientError(normalizedError)) {
+          logger.warn(normalizedError.message, span);
+        } else {
+          logger.error(normalizedError.message, normalizedError, span);
+        }
+      } catch (hookError) {
+        logHookFailureOnce("onError", hookError);
+      } finally {
+        done();
       }
-    } catch (hookError) {
-      logHookFailureOnce("onError", hookError);
-    }
-  });
+    },
+  );
 
-  fastify.addHook("onRequestAbort", async (req: FastifyRequest) => {
-    try {
-      endSpan(req, { errorType: "client_abort" });
-    } catch (error) {
-      logHookFailureOnce("onRequestAbort", error);
-    }
-  });
+  fastify.addHook(
+    "onRequestAbort",
+    (req: FastifyRequest, done: HookHandlerDoneFunction) => {
+      try {
+        endSpan(req, { errorType: "client_abort" });
+      } catch (error) {
+        logHookFailureOnce("onRequestAbort", error);
+      } finally {
+        done();
+      }
+    },
+  );
 
-  fastify.addHook("onTimeout", async (req: FastifyRequest, _reply) => {
-    try {
-      endSpan(req, { errorType: "timeout" });
-    } catch (error) {
-      logHookFailureOnce("onTimeout", error);
-    }
-  });
+  fastify.addHook(
+    "onTimeout",
+    (
+      req: FastifyRequest,
+      _reply: FastifyReply,
+      done: HookHandlerDoneFunction,
+    ) => {
+      try {
+        endSpan(req, { errorType: "timeout" });
+      } catch (error) {
+        logHookFailureOnce("onTimeout", error);
+      } finally {
+        done();
+      }
+    },
+  );
 }
 
 function resolveSpanNameFormat(
@@ -943,19 +1120,15 @@ function resolveKnownHttpMethods(
   return methods;
 }
 
-function normalizeRootApiPath(
-  value: unknown,
+interface RootApiPathBoundary {
+  path: string;
+  pathWithSlash: string;
+}
+
+function normalizeRootApiPathEntry(
+  value: string,
   warn: (message: string) => void,
 ): string {
-  if (value === undefined) {
-    return DEFAULT_ROOT_API_PATH;
-  }
-  if (typeof value !== "string") {
-    warn(
-      `Invalid rootApiPath "${String(value)}": expected a string; falling back to "${DEFAULT_ROOT_API_PATH}".`,
-    );
-    return DEFAULT_ROOT_API_PATH;
-  }
   const trimmed = value.trim();
   const withLeadingSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
   const normalized = withLeadingSlash.replace(/\/+$/, "");
@@ -964,6 +1137,177 @@ function normalizeRootApiPath(
     warn(
       `rootApiPath "${value}" was normalized to "${result}"; set the option to the normalized value to silence this warning.`,
     );
+  }
+  return result;
+}
+
+function normalizeRootApiPaths(
+  value: unknown,
+  warn: (message: string) => void,
+): { boundaries: RootApiPathBoundary[]; tracesAllPaths: boolean } {
+  let normalizedPaths: string[];
+  if (value === undefined) {
+    normalizedPaths = [DEFAULT_ROOT_API_PATH];
+  } else if (typeof value === "string") {
+    normalizedPaths = [normalizeRootApiPathEntry(value, warn)];
+  } else if (Array.isArray(value)) {
+    normalizedPaths = [];
+    const seen = new Set<string>();
+    for (const entry of value) {
+      if (typeof entry !== "string") {
+        warn(
+          `Invalid rootApiPath entry "${String(entry)}": expected a string; ignoring it.`,
+        );
+        continue;
+      }
+      const result = normalizeRootApiPathEntry(entry, warn);
+      if (!seen.has(result)) {
+        seen.add(result);
+        normalizedPaths.push(result);
+      }
+    }
+    if (normalizedPaths.length === 0) {
+      warn(
+        `Invalid rootApiPath "${String(value)}": expected a non-empty string or an array with at least one valid string; falling back to "${DEFAULT_ROOT_API_PATH}".`,
+      );
+      normalizedPaths = [DEFAULT_ROOT_API_PATH];
+    }
+  } else {
+    warn(
+      `Invalid rootApiPath "${String(value)}": expected a string or an array of strings; falling back to "${DEFAULT_ROOT_API_PATH}".`,
+    );
+    normalizedPaths = [DEFAULT_ROOT_API_PATH];
+  }
+
+  const boundaries: RootApiPathBoundary[] = [];
+  let tracesAllPaths = false;
+  for (const path of normalizedPaths) {
+    if (path === "/") {
+      tracesAllPaths = true;
+      continue;
+    }
+    boundaries.push({ path, pathWithSlash: `${path}/` });
+  }
+  return { boundaries, tracesAllPaths };
+}
+
+interface NormalizedServerAddress {
+  address?: string;
+  port?: number;
+}
+
+function resolveServerAddressOption(
+  value: unknown,
+  warn: (message: string) => void,
+): NormalizedServerAddress {
+  if (value === undefined) {
+    return {};
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    warn(
+      `Invalid serverAddress "${String(value)}": expected an object with optional address and port; ignoring the override.`,
+    );
+    return {};
+  }
+  const raw = value as { address?: unknown; port?: unknown };
+  const result: NormalizedServerAddress = {};
+  if (raw.address !== undefined) {
+    if (typeof raw.address !== "string") {
+      warn(
+        `Invalid serverAddress.address "${String(raw.address)}": expected a non-empty string; ignoring the address override.`,
+      );
+    } else {
+      const trimmed = raw.address.trim();
+      if (trimmed === "") {
+        warn(
+          `Invalid serverAddress.address "${raw.address}": expected a non-empty string; ignoring the address override.`,
+        );
+      } else {
+        result.address = normalizeServerAddress(trimmed);
+      }
+    }
+  }
+  if (raw.port !== undefined) {
+    const port = raw.port;
+    if (
+      typeof port !== "number" ||
+      !Number.isInteger(port) ||
+      port < 0 ||
+      port > 65535
+    ) {
+      warn(
+        `Invalid serverAddress.port "${String(port)}": expected an integer between 0 and 65535; ignoring the port override.`,
+      );
+    } else {
+      result.port = port;
+    }
+  }
+  return result;
+}
+
+function normalizeExcludeRoutes(
+  value: unknown,
+  warn: (message: string) => void,
+): Map<string, Set<string>> {
+  const result = new Map<string, Set<string>>();
+  if (value === undefined) {
+    return result;
+  }
+  if (!Array.isArray(value)) {
+    warn(
+      `Invalid excludeRoutes "${String(value)}": expected an array of { route, method? } objects; ignoring the option.`,
+    );
+    return result;
+  }
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      warn(
+        `Invalid excludeRoutes entry "${String(entry)}": expected an object with a route string; ignoring it.`,
+      );
+      continue;
+    }
+    const raw = entry as { route?: unknown; method?: unknown };
+    if (typeof raw.route !== "string") {
+      warn(
+        `Invalid excludeRoutes entry route "${String(raw.route)}": expected a non-empty string starting with "/"; ignoring it.`,
+      );
+      continue;
+    }
+    const route = raw.route.trim();
+    if (route === "" || !route.startsWith("/")) {
+      warn(
+        `Invalid excludeRoutes entry route "${raw.route}": expected a non-empty string starting with "/"; ignoring it.`,
+      );
+      continue;
+    }
+    let method = EXCLUDE_ALL_METHODS;
+    if (raw.method !== undefined) {
+      if (typeof raw.method !== "string") {
+        warn(
+          `Invalid excludeRoutes entry method "${String(raw.method)}": expected a valid HTTP method or "*"; ignoring the entry.`,
+        );
+        continue;
+      }
+      const normalizedMethod = raw.method.trim().toUpperCase();
+      if (normalizedMethod !== EXCLUDE_ALL_METHODS) {
+        if (
+          normalizedMethod === "" ||
+          !HTTP_METHOD_TOKEN_RE.test(normalizedMethod)
+        ) {
+          warn(
+            `Invalid excludeRoutes entry method "${raw.method}": expected a valid HTTP method or "*"; ignoring the entry.`,
+          );
+          continue;
+        }
+        method = normalizedMethod;
+      }
+    }
+    const methods = result.get(route);
+    if (methods) {
+      methods.add(method);
+    } else {
+      result.set(route, new Set([method]));
+    }
   }
   return result;
 }
@@ -1149,7 +1493,8 @@ function normalizeHttpMethod(
  */
 function getRequestPath(url: string): string {
   if (url.startsWith("/")) {
-    return url.split("?")[0];
+    const queryIndex = url.indexOf("?");
+    return queryIndex === -1 ? url : url.slice(0, queryIndex);
   }
   return new URL(url, INTERNAL_URL_BASE).pathname;
 }
