@@ -298,6 +298,12 @@ onResponse / onError / onRequestAbort / onTimeout
 
 The span, context, start time, captured normalized method, route template and path, and owning histogram are stored in one per-request state record in a `WeakMap` rather than as properties on the request object, avoiding type pollution and allowing natural garbage collection. Slow-list requests store that record in a deferred form (`span`/`context` absent, wall-clock start time and extracted caller context captured); the span, context and `tracerSpanApi` alias are filled in only when the request materializes (slow, 5xx, thrown error, abort or timeout) — then the backdated span is created and ended by the same `endSpan` path. `onResponse` reuses the captured method and route template so the span and the metric always derive `http.route` identically. The `tracerSpanApi` alias is set to `undefined` when the span ends (it is a plain property, so it must be cleaned up explicitly).
 
+## Dependency and CI hygiene in 1.19.0
+
+- Refreshed the dev-only lockfile entries with `npm audit fix` (`cross-spawn` 7.0.6 -> 7.1.2, `js-yaml` 3.15.2 -> 3.16.0, `glob` 13.0.6 -> 13.0.7, `semver` 7.8.5 -> 7.8.6 and 6.3.1 -> 6.3.2), clearing the critical `cross-spawn` and high `js-yaml` advisories. `npm audit --omit=dev` remains clean; the remaining moderate Jest-chain advisories are tracked by the regular dependency-update tasks.
+- Pinned the reusable `common-utils` GitHub Actions workflows to a commit SHA instead of the floating `@main` branch (see `.github/workflows/`), since `NPM_TOKEN` is passed to them.
+- No runtime behaviour change, no new metric.
+
 ## Behavior changes in 1.16.0
 
 - **New opt-in slow lists for high-volume endpoints**: `slowList` (exact), `slowListPrefix` and `slowListSuffix` mark span names to trace lazily, with `slowThresholdMs` (default `100` ms; `0` traces every slow-list request). Entries are trimmed and normalized like ignore lists for the selected `spanNameFormat`; invalid entries warn and are ignored, and invalid `slowThresholdMs` values warn and fall back to `100`. Defaults keep the existing behavior: without a slow list every request is traced eagerly as before.
@@ -408,6 +414,8 @@ Consumers opt in to `spanNameFormat: "semconv"` and update ignore lists to the e
 | `@opentelemetry/core`                 | dependency | W3C trace context propagator                               |
 | `@opentelemetry/sdk-trace`            | dependency | `Span` type used by the hooks                              |
 | `@opentelemetry/semantic-conventions` | dependency | HTTP semantic attribute and metric-name constants          |
+
+`npm audit --omit=dev` reports no vulnerabilities in the shipped dependencies. The remaining moderate advisories are dev-only transitive dependencies of the Jest toolchain (the `glob`/`minimatch` chain and the `js-yaml`/`semver` tooling chain) and are tracked by the regular dependency-update tasks; they are not shipped in `dist/`.
 
 ## Build, lint, test
 

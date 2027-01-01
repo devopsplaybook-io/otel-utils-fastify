@@ -8,7 +8,8 @@ on:
 
 jobs:
   npm-merge:
-    uses: devopsplaybook-io/common-utils/.github/workflows/reusable-npm-merge.yml@main
+    # Pinned to a commit SHA of common-utils; update deliberately.
+    uses: devopsplaybook-io/common-utils/.github/workflows/reusable-npm-merge.yml@53dc5df7c5b589d45c468fca5a38ca3dda3ff9d2
     with:
       npm_package_name: "@devopsplaybook.io/otel-utils-fastify"
       node_version: "22"
